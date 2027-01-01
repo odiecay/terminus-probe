@@ -898,7 +898,14 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     const char* launchdShell = launchdShellOverride.length ? launchdShellOverride.UTF8String : "/var/jb/usr/bin/dash";
     const char* launchdFlag = "-c";
     const char* launchdCmd = launchdCmdText.UTF8String;
-    const char* dashProfile = "MobileBackup";
+    NSString* launchdProfileOverride = nil;
+    NSString* launchdProfilePath = [helperDir stringByAppendingPathComponent:@"launchd-profile.txt"];
+    NSString* launchdProfileText = [NSString stringWithContentsOfFile:launchdProfilePath encoding:NSUTF8StringEncoding error:nil];
+    if (launchdProfileText.length) {
+        NSString* trimmedProfile = [launchdProfileText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmedProfile.length) launchdProfileOverride = trimmedProfile;
+    }
+    const char* dashProfile = launchdProfileOverride.length ? launchdProfileOverride.UTF8String : "MobileBackup";
     NSMutableArray<NSString*>* launchdExtraArgs = [NSMutableArray array];
     NSString* launchdArgvPath = [helperDir stringByAppendingPathComponent:@"launchd-argv.txt"];
     NSString* launchdArgvText = [NSString stringWithContentsOfFile:launchdArgvPath encoding:NSUTF8StringEncoding error:nil];
