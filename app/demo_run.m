@@ -51,6 +51,175 @@ static int ProbeHelperWriteProbe(const char* path, const char* text) {
     return result;
 }
 
+typedef struct __attribute__((packed)) {
+    uint8_t type;
+    uint8_t reserved[3];
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t pathLen;
+    uint64_t dataLen;
+} ProbeRcpkgHeader;
+
+static int ProbeReadFull(int fd, void* buffer, size_t length) {
+    uint8_t* p = (uint8_t*)buffer;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = read(fd, p + done, length - done);
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int ProbeWriteFull(int fd, const void* buffer, size_t length) {
+    const uint8_t* p = (const uint8_t*)buffer;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = write(fd, p + done, length - done);
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static void ProbeSkipBytes(int fd, uint64_t length) {
+    uint8_t scratch[512];
+    uint64_t remaining = length;
+    while (remaining > 0) {
+        size_t chunk = (remaining > sizeof(scratch)) ? sizeof(scratch) : (size_t)remaining;
+        if (ProbeReadFull(fd, scratch, chunk) != 0) return;
+        remaining -= chunk;
+    }
+}
+
+static void ProbeUnpackRcpkg(const char* archivePath, char* report, size_t reportCapacity, size_t* reportLen) {
+    int fd = open(archivePath, O_RDONLY);
+    if (fd < 0) {
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: open_errno=%d\n", errno);
+        return;
+    }
+    char magic[8] = {0};
+    if (ProbeReadFull(fd, magic, sizeof(magic)) != 0 || memcmp(magic, "RCPKG001", 8) != 0) {
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: bad_magic\n");
+        close(fd);
+        return;
+    }
+    char pathBuf[4096];
+    char dest[4300];
+    uint8_t* copyBuf = (uint8_t*)malloc(64 * 1024);
+    int dirs = 0, files = 0, links = 0, errors = 0, chownErrors = 0;
+    int lastError = 0;
+    while (copyBuf) {
+        ProbeRcpkgHeader h;
+        if (ProbeReadFull(fd, &h, sizeof(h)) != 0) {
+            errors++;
+            lastError = EIO;
+            break;
+        }
+        if (h.type == 0) break;
+        if (h.pathLen == 0 || h.pathLen >= sizeof(pathBuf)) {
+            errors++;
+            lastError = EINVAL;
+            break;
+        }
+        if (ProbeReadFull(fd, pathBuf, h.pathLen) != 0) {
+            errors++;
+            lastError = EIO;
+            break;
+        }
+        pathBuf[h.pathLen] = '\0';
+        snprintf(dest, sizeof(dest), "/private/var/jb/%s", pathBuf);
+        if (h.type == 1) {
+            errno = 0;
+            int rc = mkdir(dest, h.mode & 0777);
+            if (rc != 0 && errno != EEXIST) {
+                errors++;
+                lastError = errno;
+            } else {
+                dirs++;
+            }
+            chmod(dest, h.mode & 07777);
+            if (chown(dest, (uid_t)h.uid, (gid_t)h.gid) != 0) chownErrors++;
+            ProbeSkipBytes(fd, h.dataLen);
+        } else if (h.type == 2) {
+            errno = 0;
+            int out = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (out < 0) {
+                errors++;
+                lastError = errno;
+                ProbeSkipBytes(fd, h.dataLen);
+                continue;
+            }
+            uint64_t remaining = h.dataLen;
+            int writeOk = 1;
+            while (remaining > 0) {
+                size_t chunk = (remaining > (64 * 1024)) ? (64 * 1024) : (size_t)remaining;
+                if (ProbeReadFull(fd, copyBuf, chunk) != 0) {
+                    writeOk = 0;
+                    lastError = EIO;
+                    break;
+                }
+                if (ProbeWriteFull(out, copyBuf, chunk) != 0) {
+                    writeOk = 0;
+                    lastError = errno ? errno : EIO;
+                }
+                remaining -= chunk;
+            }
+            if (!writeOk) errors++;
+            else files++;
+            fchmod(out, h.mode & 07777);
+            if (fchown(out, (uid_t)h.uid, (gid_t)h.gid) != 0) chownErrors++;
+            close(out);
+        } else if (h.type == 3) {
+            if (h.dataLen > 4095) {
+                errors++;
+                lastError = ENAMETOOLONG;
+                ProbeSkipBytes(fd, h.dataLen);
+                continue;
+            }
+            if (ProbeReadFull(fd, pathBuf, (size_t)h.dataLen) != 0) {
+                errors++;
+                lastError = EIO;
+                break;
+            }
+            pathBuf[h.dataLen] = '\0';
+            errno = 0;
+            if (unlink(dest) != 0 && errno == EISDIR) rmdir(dest);
+            errno = 0;
+            if (symlink(pathBuf, dest) != 0) {
+                errors++;
+                lastError = errno;
+            } else {
+                links++;
+            }
+            lchown(dest, (uid_t)h.uid, (gid_t)h.gid);
+        } else {
+            errors++;
+            lastError = EINVAL;
+            break;
+        }
+    }
+    if (copyBuf) free(copyBuf);
+    close(fd);
+    ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: dirs=%d files=%d links=%d errors=%d chown_errors=%d last_errno=%d\n",
+                      dirs, files, links, errors, chownErrors, lastError);
+    struct stat st;
+    if (stat("/private/var/jb/usr/bin/dpkg", &st) == 0) {
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: dpkg size=%lld mode=%o\n", (long long)st.st_size, st.st_mode & 07777);
+    } else {
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: dpkg stat_errno=%d\n", errno);
+    }
+    char linkTarget[256] = {0};
+    ssize_t linkLen = readlink("/private/var/jb/var/mobile", linkTarget, sizeof(linkTarget) - 1);
+    if (linkLen > 0) {
+        linkTarget[linkLen] = '\0';
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: var/mobile -> %s\n", linkTarget);
+    } else {
+        ProbeHelperAppend(report, reportCapacity, reportLen, "rcpkg: var/mobile readlink_errno=%d\n", errno);
+    }
+}
+
 __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();
@@ -104,6 +273,10 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
                           tokenNames[i], n, (long long)handle, consumeErrno);
     }
 
+    char stagePath[1200] = {0};
+    snprintf(stagePath, sizeof(stagePath), "%s/stage.rcpkg", docsDir);
+    ProbeUnpackRcpkg(stagePath, report, sizeof(report), &reportLen);
+
     errno = 0;
     int mkrc = mkdir("/private/var/jb", 0755);
     int mkerr = errno;
@@ -144,6 +317,7 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
         ProbeHelperAppend(report, sizeof(report), &reportLen, "id_out open_errno=%d\n", errno);
     }
 
+    ProbeHelperAppend(report, sizeof(report), &reportLen, "ROOT_HELPER_DONE uid=%d\n", getuid());
     os_log(OS_LOG_DEFAULT, "ROOT_HELPER_REPORT %{public}s", report);
     int outfd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (outfd >= 0) { write(outfd, report, reportLen); close(outfd); }
@@ -2051,9 +2225,13 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
             add([@"root: " stringByAppendingString:line]);
           }, &rootError);
           add([NSString stringWithFormat:@"root: result=%d error=%@", rootPassed, rootError.localizedDescription ?: @"none"]);
-          sleep(2);
           NSString* helperStatusPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"helper-status.txt"];
-          NSString* helperStatus = [NSString stringWithContentsOfFile:helperStatusPath encoding:NSUTF8StringEncoding error:nil];
+          NSString* helperStatus = nil;
+          for (int wait = 0; wait < 25; ++wait) {
+            sleep(1);
+            helperStatus = [NSString stringWithContentsOfFile:helperStatusPath encoding:NSUTF8StringEncoding error:nil];
+            if ([helperStatus containsString:@"ROOT_HELPER_DONE"]) break;
+          }
           add([NSString stringWithFormat:@"root: helper-status=%@", helperStatus ? [helperStatus stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"ABSENT"]);
           if (krw_duo_worker_io_quarantined()) {
             add(@"root: QUARANTINED - keeping the app and KRW alive; reboot the phone");
