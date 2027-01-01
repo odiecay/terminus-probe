@@ -1129,6 +1129,123 @@ static void ProbeRunSleepWatch(uint64_t slide, void (^add)(NSString*)) {
          (unsigned long long)sawP, (unsigned long long)sawA]);
 }
 
+static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
+    (void)slide;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            add(@"stale: no Metal device");
+            return;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) {
+            add(@"stale: no command queue");
+            return;
+        }
+        NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                         "kernel void touch(device uint *b [[buffer(0)]], constant uint &idx [[buffer(1)]], constant uint &val [[buffer(2)]]) { b[idx] = val; }\n"
+                         "kernel void poke(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], constant uint &val [[buffer(2)]], device uint *out [[buffer(3)]]) { device uint *p = (device uint *)((device char *)b + delta); *p = val; out[0] = *p; }\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        if (!lib) {
+            add([NSString stringWithFormat:@"stale: library failed: %@", err.localizedDescription ?: @"?"]);
+            return;
+        }
+        id<MTLFunction> touchFn = [lib newFunctionWithName:@"touch"];
+        id<MTLFunction> pokeFn = [lib newFunctionWithName:@"poke"];
+        id<MTLComputePipelineState> touchPso = touchFn ? [dev newComputePipelineStateWithFunction:touchFn error:nil] : nil;
+        id<MTLComputePipelineState> pokePso = pokeFn ? [dev newComputePipelineStateWithFunction:pokeFn error:nil] : nil;
+        if (!touchPso || !pokePso) {
+            add(@"stale: pipeline creation failed");
+            return;
+        }
+        id<MTLBuffer> keeper = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outBuf = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        if (!keeper || !outBuf) {
+            add(@"stale: keeper alloc failed");
+            return;
+        }
+        keeper.label = @"keeper";
+        outBuf.label = @"out";
+        uint64_t keeperAddr = (uint64_t)keeper.gpuAddress;
+        add([NSString stringWithFormat:@"stale: keeper gpu=%#llx out gpu=%#llx", (unsigned long long)keeperAddr,
+             (unsigned long long)outBuf.gpuAddress]);
+
+        uint64_t victimAddr = 0;
+        BOOL touched = NO;
+        @autoreleasepool {
+            id<MTLBuffer> victim = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+            victimAddr = (uint64_t)victim.gpuAddress;
+            add([NSString stringWithFormat:@"stale: victim gpu=%#llx contents=%p", (unsigned long long)victimAddr, victim.contents]);
+            if (victim && victim.contents) {
+                uint32_t idx = 0, val = 0x11111111u;
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:touchPso];
+                [enc setBuffer:victim offset:0 atIndex:0];
+                [enc setBytes:&idx length:sizeof(idx) atIndex:1];
+                [enc setBytes:&val length:sizeof(val) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                touched = (((const uint32_t*)victim.contents)[0] == 0x11111111u);
+                add([NSString stringWithFormat:@"stale: GPU touch victim status=%ld cpu_sees=%#x", (long)cb.status,
+                     ((const uint32_t*)victim.contents)[0]]);
+            }
+        }
+        add([NSString stringWithFormat:@"stale: victim released touched=%d", touched]);
+        /* Give the driver a moment to tear down the mapping/free the pages. */
+        for (int i = 0; i < 3; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        usleep(300 * 1000);
+
+        /* Poke the released GPU VA through pointer arithmetic from the keeper buffer. */
+        long delta = (long)(victimAddr - keeperAddr);
+        uint32_t val = 0xC0FFEE01u;
+        id<MTLCommandBuffer> pcb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+        [penc setComputePipelineState:pokePso];
+        [penc setBuffer:keeper offset:0 atIndex:0];
+        [penc setBytes:&delta length:sizeof(delta) atIndex:1];
+        [penc setBytes:&val length:sizeof(val) atIndex:2];
+        [penc setBuffer:outBuf offset:0 atIndex:3];
+        [penc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [penc endEncoding];
+        [pcb commit];
+        [pcb waitUntilCompleted];
+        uint32_t outVal = ((const uint32_t*)outBuf.contents)[0];
+        add([NSString stringWithFormat:@"stale: poke status=%ld delta=%ld out=%#x", (long)pcb.status, delta, outVal]);
+
+        /* Spray new buffers hoping to reuse the freed physical page, then look for the marker. */
+        NSMutableArray<id<MTLBuffer>>* spray = [NSMutableArray array];
+        for (int i = 0; i < 96; ++i) {
+            id<MTLBuffer> b = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+            if (b && b.contents) {
+                memset(b.contents, 0x22, 0x4000);
+                ((uint32_t*)b.contents)[0] = 0x22222222u;
+                [spray addObject:b];
+            }
+        }
+        int hits = 0;
+        for (NSUInteger i = 0; i < spray.count; ++i) {
+            id<MTLBuffer> b = spray[i];
+            uint32_t v0 = ((const uint32_t*)b.contents)[0];
+            if (v0 != 0x22222222u || ((const uint8_t*)b.contents)[4] != 0x22) {
+                hits++;
+                if (hits <= 6) {
+                    add([NSString stringWithFormat:@"stale: spray[%lu] gpu=%#llx changed: %08x %02x", (unsigned long)i,
+                         (unsigned long long)b.gpuAddress, v0, ((const uint8_t*)b.contents)[4]]);
+                }
+            }
+        }
+        add([NSString stringWithFormat:@"stale: spray buffers=%lu hits=%d", (unsigned long)spray.count, hits]);
+    }
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -1144,6 +1261,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doSlots = [probeMode isEqualToString:@"slots"];
     BOOL doWatch = [probeMode isEqualToString:@"watch"];
     BOOL doSleepWatch = [probeMode isEqualToString:@"sleepwatch"];
+    BOOL doStale = [probeMode isEqualToString:@"stale"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1237,6 +1355,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doSleepWatch) {
         ProbeRunSleepWatch(info.kernelSlide, add);
+      }
+      if (doStale) {
+        ProbeRunStale(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
