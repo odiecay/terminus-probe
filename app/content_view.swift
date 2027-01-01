@@ -49,6 +49,7 @@ struct ContentView: View {
             else if automatic("--probe-sleepwatch") { runProbe(mode: "sleepwatch") }
             else if automatic("--probe-stale") { runProbe(mode: "stale") }
             else if automatic("--probe-race") { runProbe(mode: "race") }
+            else if automatic("--probe-reuse") { runProbe(mode: "reuse") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }
