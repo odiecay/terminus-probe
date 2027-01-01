@@ -158,41 +158,65 @@ static BOOL RCValidateThreadForTask(const RCDemoLayout* layout, uint64_t proc, u
 
 BOOL RCDemoResolveWorkerThreadForProc(uint64_t proc, uint64_t* taskOut, uint64_t* threadOut, uint64_t* threadROOut, uint32_t* ctidOut, uint32_t* threadCountOut) {
     if (!gLayoutReady || !taskOut || !threadOut || !threadROOut || !ctidOut || !RCKernelPointer(proc, gLayout.kernel_va_bits)) return NO;
+    uint32_t bits = gLayout.kernel_va_bits;
     uint64_t procRO = 0, task = 0, head = 0, cur = 0;
-    if (!RCReadPointer(proc + RCProcROOffset, gLayout.kernel_va_bits, &procRO) || !RCReadPointer(procRO + RCProcROTaskOffset, gLayout.kernel_va_bits, &task) ||
-        !RCKernelPointer(task, gLayout.kernel_va_bits))
-        return NO;
+    if (!RCReadPointer(proc + RCProcROOffset, bits, &procRO) || !RCReadPointer(procRO + RCProcROTaskOffset, bits, &task) || !RCKernelPointer(task, bits)) return NO;
     head = task + RCTaskThreadsOffset;
-    if (!RCReadPointer(head, gLayout.kernel_va_bits, &cur)) return NO;
-    uint64_t firstThread = 0, firstTro = 0, bestThread = 0, bestTro = 0;
-    uint32_t firstCtid = 0, bestCtid = 0, validCount = 0, rawIndex = 0;
-    for (; cur && cur != head && rawIndex < 2048; ++rawIndex) {
-        uint64_t tro = 0;
+    if (!RCReadPointer(head, bits, &cur)) return NO;
+    enum { RCWorkerMaxCandidates = 48 };
+    struct { uint64_t thread, tro; uint32_t ctid; int rawIndex, activeHits, kstackOk; } candidates[RCWorkerMaxCandidates];
+    int candidateCount = 0, validCount = 0;
+    for (unsigned rawIndex = 0; cur && cur != head && rawIndex < 2048; ++rawIndex) {
+        uint64_t tro = 0, kstack = 0;
         uint32_t ctid = 0;
         if (RCValidateThreadForTask(&gLayout, proc, task, cur, &tro, &ctid)) {
-            if (validCount == 0) {
-                firstThread = cur;
-                firstTro = tro;
-                firstCtid = ctid;
-            }
-            if (rawIndex > 0 && !bestThread) {
-                bestThread = cur;
-                bestTro = tro;
-                bestCtid = ctid;
-            }
             validCount++;
+            if (candidateCount < RCWorkerMaxCandidates) {
+                int kstackOk = RCReadPointer(cur + RCThreadKernelStackOffset, bits, &kstack) ? 1 : 0;
+                candidates[candidateCount].thread = cur;
+                candidates[candidateCount].tro = tro;
+                candidates[candidateCount].ctid = ctid;
+                candidates[candidateCount].rawIndex = (int)rawIndex;
+                candidates[candidateCount].activeHits = 0;
+                candidates[candidateCount].kstackOk = kstackOk;
+                candidateCount++;
+            }
         }
         uint64_t next = 0;
-        if (!RCReadPointer(cur + gLayout.thread_task_threads, gLayout.kernel_va_bits, &next) || next == cur) break;
+        if (!RCReadPointer(cur + gLayout.thread_task_threads, bits, &next) || next == cur) break;
         cur = next;
     }
     if (validCount == 0) return NO;
-    BOOL useBest = bestThread != 0;
+    /* Launchd/dtappserviced worker threads are preferred over thread 0 (main).
+     * Sample the per-CPU active thread pointer for a few milliseconds so we
+     * pick one that is actually running when the guard is armed. */
+    for (int round = 0; round < 5; ++round) {
+        for (int i = 0; i < candidateCount; ++i) {
+            uint64_t cpu = 0, active = 0;
+            if (RCReadPointer(candidates[i].thread + 0x1b8, bits, &cpu) && RCReadPointer(cpu + 0x30, bits, &active) &&
+                krw_canonical_pointer(active, bits) == krw_canonical_pointer(candidates[i].thread, bits))
+                candidates[i].activeHits++;
+        }
+        usleep(1000);
+    }
+    int firstAny = -1, firstWorker = -1, bestActiveWorker = -1, bestActiveScore = -1;
+    for (int i = 0; i < candidateCount; ++i) {
+        if (firstAny < 0) firstAny = i;
+        if (candidates[i].rawIndex > 0 && firstWorker < 0) firstWorker = i;
+        if (candidates[i].rawIndex > 0 && candidates[i].activeHits > 0) {
+            int score = candidates[i].activeHits * 100 + candidates[i].kstackOk * 10;
+            if (score > bestActiveScore) {
+                bestActiveScore = score;
+                bestActiveWorker = i;
+            }
+        }
+    }
+    int chosen = bestActiveWorker >= 0 ? bestActiveWorker : (firstWorker >= 0 ? firstWorker : firstAny);
     *taskOut = task;
-    *threadOut = useBest ? bestThread : firstThread;
-    *threadROOut = useBest ? bestTro : firstTro;
-    *ctidOut = useBest ? bestCtid : firstCtid;
-    if (threadCountOut) *threadCountOut = validCount;
+    *threadOut = candidates[chosen].thread;
+    *threadROOut = candidates[chosen].tro;
+    *ctidOut = candidates[chosen].ctid;
+    if (threadCountOut) *threadCountOut = (uint32_t)validCount;
     return YES;
 }
 
@@ -311,17 +335,17 @@ pid_t RCDemoPIDForName(const char* name) {
             pid_t* pids = storage.mutableBytes;
             size_t count = (size_t)bytes / sizeof(*pids);
             for (size_t index = 0; index < count; ++index) {
-                if (pids[index] <= 1) continue;
+                if (pids[index] < 1) continue;
                 if (RCPIDNameMatches(pids[index], name)) {
                     return pids[index];
                 }
             }
         }
     }
-    // SpringBoard normally has a low PID after boot. If libproc omitted it,
+    // SpringBoard/launchd normally have low PIDs after boot. If libproc omitted them,
     // probe only this bounded range through the exact PID hash.
     if (gLayoutReady) {
-        for (pid_t pid = 2; pid <= 4096; ++pid) {
+        for (pid_t pid = 1; pid <= 4096; ++pid) {
             if (!RCPIDNameMatches(pid, name)) continue;
             return pid;
         }
