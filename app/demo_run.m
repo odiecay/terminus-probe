@@ -1517,6 +1517,115 @@ static void ProbeRunReuse(uint64_t slide, void (^add)(NSString*)) {
     }
 }
 
+static void ProbeRunReclaim(uint64_t slide, void (^add)(NSString*)) {
+    (void)slide;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        if (!dev || !q) {
+            add(@"reclaim: no Metal");
+            return;
+        }
+        NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                         "kernel void touch(device uint *b [[buffer(0)]], constant uint &idx [[buffer(1)]], constant uint &val [[buffer(2)]]) { b[idx] = val; }\n"
+                         "kernel void peek(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); out[0] = *p; }\n"
+                         "kernel void poke(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], constant uint &val [[buffer(2)]], device uint *out [[buffer(3)]]) { device uint *p = (device uint *)((device char *)b + delta); *p = val; out[0] = *p; }\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        id<MTLComputePipelineState> touchPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"touch"] error:nil] : nil;
+        id<MTLComputePipelineState> peekPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"peek"] error:nil] : nil;
+        id<MTLComputePipelineState> pokePso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"poke"] error:nil] : nil;
+        if (!touchPso || !peekPso || !pokePso) {
+            add(@"reclaim: pipeline fail");
+            return;
+        }
+        id<MTLBuffer> keeper = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outBuf = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        uint64_t keeperAddr = (uint64_t)keeper.gpuAddress;
+        add([NSString stringWithFormat:@"reclaim: keeper gpu=%#llx", (unsigned long long)keeperAddr]);
+        static const NSUInteger sizes[] = {0x1000, 0x2000, 0x8000, 0x10000, 0x20000, 0x40000,
+                                           0x80000, 0x100000, 0x6000, 0x18000, 0x30000, 0x1000};
+        int nsizes = (int)(sizeof(sizes) / sizeof(sizes[0]));
+        int hits = 0;
+        for (int trial = 0; trial < 12; ++trial) {
+            uint64_t victimAddr = 0;
+            BOOL touched = NO;
+            @autoreleasepool {
+                id<MTLBuffer> victim = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+                victimAddr = (uint64_t)victim.gpuAddress;
+                if (victim && victim.contents) {
+                    ((uint32_t*)victim.contents)[0] = 0x12345678u;
+                    uint32_t idx = 0, val = 0x11111111u;
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:touchPso];
+                    [enc setBuffer:victim offset:0 atIndex:0];
+                    [enc setBytes:&idx length:sizeof(idx) atIndex:1];
+                    [enc setBytes:&val length:sizeof(val) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    touched = (((uint32_t*)victim.contents)[0] == 0x11111111u);
+                }
+            }
+            if (!touched) {
+                add([NSString stringWithFormat:@"reclaim: trial=%d touch-fail", trial]);
+                continue;
+            }
+            long delta = (long)(victimAddr - keeperAddr);
+            @autoreleasepool {
+                NSMutableArray<id<MTLBuffer>>* objs = [NSMutableArray array];
+                NSMutableString* gvas = [NSMutableString string];
+                for (int si = 0; si < nsizes; ++si) {
+                    id<MTLBuffer> b = [dev newBufferWithLength:sizes[si] options:MTLResourceStorageModeShared];
+                    if (!b || !b.contents) continue;
+                    size_t fill = sizes[si] < 0x1000 ? sizes[si] : 0x1000;
+                    memset(b.contents, 0x55, fill);
+                    ((uint32_t*)b.contents)[0] = 0x55550000u + (uint32_t)objs.count;
+                    if (objs.count < 4) [gvas appendFormat:@"%#llx(%#lx) ", (unsigned long long)b.gpuAddress, (unsigned long)sizes[si]];
+                    [objs addObject:b];
+                }
+                id<MTLCommandBuffer> rcb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+                [renc setComputePipelineState:peekPso];
+                [renc setBuffer:keeper offset:0 atIndex:0];
+                [renc setBytes:&delta length:sizeof(delta) atIndex:1];
+                [renc setBuffer:outBuf offset:0 atIndex:2];
+                [renc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [renc endEncoding];
+                [rcb commit];
+                [rcb waitUntilCompleted];
+                uint32_t peekVal = ((const uint32_t*)outBuf.contents)[0];
+                int match = -1;
+                if (peekVal >= 0x55550000u && peekVal < 0x55550000u + (uint32_t)objs.count) match = (int)(peekVal - 0x55550000u);
+                if (match >= 0) hits++;
+                add([NSString stringWithFormat:@"reclaim: trial=%d n=%lu peek=%#x match=%d gvas=%@status=%ld", trial,
+                     (unsigned long)objs.count, peekVal, match, gvas, (long)rcb.status]);
+                if (match >= 0) {
+                    uint32_t marker = 0xC0FFEE05u;
+                    id<MTLCommandBuffer> pcb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+                    [penc setComputePipelineState:pokePso];
+                    [penc setBuffer:keeper offset:0 atIndex:0];
+                    [penc setBytes:&delta length:sizeof(delta) atIndex:1];
+                    [penc setBytes:&marker length:sizeof(marker) atIndex:2];
+                    [penc setBuffer:outBuf offset:0 atIndex:3];
+                    [penc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    [penc endEncoding];
+                    [pcb commit];
+                    [pcb waitUntilCompleted];
+                    id<MTLBuffer> hit = objs[(NSUInteger)match];
+                    add([NSString stringWithFormat:@"reclaim: trial=%d HIT obj[%d] size=%#lx after-poke=%#x out=%#x status=%ld", trial, match,
+                         (unsigned long)sizes[match % nsizes], ((const uint32_t*)hit.contents)[0],
+                         ((const uint32_t*)outBuf.contents)[0], (long)pcb.status]);
+                }
+            }
+        }
+        add([NSString stringWithFormat:@"reclaim: done hits=%d", hits]);
+    }
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -1535,6 +1644,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doStale = [probeMode isEqualToString:@"stale"];
     BOOL doRace = [probeMode isEqualToString:@"race"];
     BOOL doReuse = [probeMode isEqualToString:@"reuse"];
+    BOOL doReclaim = [probeMode isEqualToString:@"reclaim"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1637,6 +1747,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doReuse) {
         ProbeRunReuse(info.kernelSlide, add);
+      }
+      if (doReclaim) {
+        ProbeRunReclaim(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
