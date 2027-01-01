@@ -52,6 +52,7 @@ struct ContentView: View {
             else if automatic("--probe-reuse") { runProbe(mode: "reuse") }
             else if automatic("--probe-reclaim") { runProbe(mode: "reclaim") }
             else if automatic("--probe-pte") { runProbe(mode: "pte") }
+            else if automatic("--probe-nocopy") { runProbe(mode: "nocopy") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }
