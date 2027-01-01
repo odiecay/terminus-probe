@@ -862,7 +862,14 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     if (!launchdCmdText.length) {
         launchdCmdText = [NSString stringWithFormat:@"{ /var/jb/usr/bin/id; /var/jb/usr/bin/dpkg --version; /var/jb/usr/bin/apt-get --version; } > '%@/launchd_out.txt' 2>&1", helperDir];
     }
-    const char* launchdShell = "/var/jb/usr/bin/dash";
+    NSString* launchdShellOverride = nil;
+    NSString* launchdShellFile = [helperDir stringByAppendingPathComponent:@"launchd-shell.txt"];
+    NSString* launchdShellText = [NSString stringWithContentsOfFile:launchdShellFile encoding:NSUTF8StringEncoding error:nil];
+    if (launchdShellText.length) {
+        NSString* trimmed = [launchdShellText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length) launchdShellOverride = trimmed;
+    }
+    const char* launchdShell = launchdShellOverride.length ? launchdShellOverride.UTF8String : "/var/jb/usr/bin/dash";
     const char* launchdFlag = "-c";
     const char* launchdCmd = launchdCmdText.UTF8String;
     const char* dashProfile = "MobileBackup";
@@ -1049,6 +1056,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s profile=%s attr_init=%llu persona=%llu uid=%llu gid=%llu sb_profile_ret=%llu sb_container_ret=%llu sb_macret=%llu sb_size=%zu status=%@ ret=%llu", executable, arg1, sbProfile, attrInitResult, personaResult, personaUidResult, personaGidResult, sbProfileResult, sbContainerResult, sbMacResult, sbAttrsSize, helperOutput, spawnResult);
     if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
 
+    usleep(800000); // let the root helper finish copying tools into the app bundle
     uint64_t dashAttrInit = UINT64_MAX, dashSbInit = UINT64_MAX, dashSbProfileRet = UINT64_MAX, dashSbContainerRet = UINT64_MAX, dashSbMacRet = UINT64_MAX;
     arguments[0] = remoteBuffer + dashSbAttrsOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsInitFn, arguments, 1, NULL, 0, NULL, error, @"dash-sbattrs-init"))

@@ -4,6 +4,7 @@
 #import "krw_private.h"
 #import "remotecall/duo_milestone.h"
 
+#import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <Metal/Metal.h>
@@ -89,6 +90,37 @@ static void ProbeExecTest(const char* label, const char* exe, char* const argv[]
         }
     }
     ProbeHelperAppend(report, reportCapacity, reportLen, "exec %s: ret=%d errno=%d pid=%d wait=%d out=%s\n", label, spawnRet, spawnErrno, (int)child, waitStatus, first);
+}
+
+static int ProbeCopyLargeFile(const char* source, const char* destination, mode_t mode) {
+    int in = open(source, O_RDONLY);
+    if (in < 0) return -(errno ? errno : -1);
+    int out = open(destination, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (out < 0) {
+        int err = -(errno ? errno : -1);
+        close(in);
+        return err;
+    }
+    uint8_t* buf = (uint8_t*)malloc(64 * 1024);
+    if (!buf) { close(in); close(out); return -ENOMEM; }
+    int result = 0;
+    while (1) {
+        ssize_t n = read(in, buf, 64 * 1024);
+        if (n < 0) { result = -(errno ? errno : -1); break; }
+        if (n == 0) break;
+        ssize_t done = 0;
+        while (done < n) {
+            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            if (w <= 0) { result = -(errno ? errno : -1); break; }
+            done += w;
+        }
+        if (result != 0) break;
+    }
+    free(buf);
+    close(in);
+    fchmod(out, mode);
+    close(out);
+    return result;
 }
 
 typedef struct __attribute__((packed)) {
@@ -339,6 +371,23 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
         }
     } else {
         ProbeHelperAppend(report, sizeof(report), &reportLen, "sileo_tokens: no_container_file errno=%d\n", errno);
+    }
+
+    char selfPath[1024] = {0};
+    uint32_t selfPathSize = sizeof(selfPath);
+    if (_NSGetExecutablePath(selfPath, &selfPathSize) == 0) {
+        char* selfSlash = strrchr(selfPath, '/');
+        if (selfSlash) {
+            *selfSlash = '\0';
+            static const char* const copyTools[] = { "dash", "dpkg", "apt-get" };
+            for (size_t ti = 0; ti < sizeof(copyTools) / sizeof(copyTools[0]); ++ti) {
+                char srcPath[256] = {0}, dstPath[1300] = {0};
+                snprintf(srcPath, sizeof(srcPath), "/var/jb/usr/bin/%s", copyTools[ti]);
+                snprintf(dstPath, sizeof(dstPath), "%s/%s", selfPath, copyTools[ti]);
+                int copyRc = ProbeCopyLargeFile(srcPath, dstPath, 0755);
+                ProbeHelperAppend(report, sizeof(report), &reportLen, "toolcopy %s rc=%d dest=%s\n", copyTools[ti], copyRc, dstPath);
+            }
+        }
     }
 
     char stagePath[1200] = {0};
