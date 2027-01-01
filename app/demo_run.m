@@ -700,43 +700,56 @@ static void ProbeRunIdle(uint64_t slide, void (^add)(NSString*)) {
         long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
         add([NSString stringWithFormat:@"idle: initial submit status=%ld", s]);
     }
-    unsigned lastPowered = 0xffffffffu, lastGate = 0xffffffffu;
+    /* Release every GPU client/queue so the accelerator can power down. */
+    ProbeChurnStop(&st);
+    add(@"idle: all GPU clients/queues released; sampling handoff for 25s");
+    unsigned lastPowered = 0xffffffffu, lastGate = 0xffffffffu, lastDekker = 0xffffffffu;
     uint32_t lastActive = 0xffffffffu;
     int sawPoweredOn = 0;
     const int totalTicks = 125; /* 125 * 200ms = 25s */
     for (int tick = 1; tick <= totalTicks; ++tick) {
         usleep(200 * 1000);
-        uint8_t flags[0x30] = {0};
+        uint8_t flags[0x20] = {0}, head[0x20] = {0};
         uint32_t active = 0xffffffffu;
         uint64_t w630 = 0;
-        krw_kreadbuf(handoffVA + 0x18, &active, 4);
+        krw_kreadbuf(handoffVA + 0x10, head, sizeof(head));
         krw_kreadbuf(handoffVA + 0x630, &w630, 8);
-        krw_kreadbuf(handoffVA + 0x638, flags, 0x20);
+        krw_kreadbuf(handoffVA + 0x638, flags, sizeof(flags));
+        memcpy(&active, head + 8, 4);
+        uint32_t dekker = 0;
+        memcpy(&dekker, head, 4);
         unsigned powered = flags[0];
         unsigned gate = flags[0x10];
-        int changed = (powered != lastPowered) || (gate != lastGate) || (active != lastActive);
+        int changed = (powered != lastPowered) || (gate != lastGate) || (active != lastActive) || (dekker != lastDekker);
         if (changed || tick == 1 || (tick % 10) == 0) {
-            add([NSString stringWithFormat:@"idle: t=%dms powered=%u gate=%u active=%#x w630=%#llx",
-                 tick * 200, powered, gate, active, (unsigned long long)w630]);
+            add([NSString stringWithFormat:@"idle: t=%dms powered=%u gate=%u active=%#x dekker=%#x w630=%#llx",
+                 tick * 200, powered, gate, active, dekker, (unsigned long long)w630]);
         }
         if (powered) sawPoweredOn++;
         lastPowered = powered;
         lastGate = gate;
         lastActive = active;
-        /* At t=10s, if still not idle, leave it alone; the 25s loop checks the full window. */
+        lastDekker = dekker;
     }
     add([NSString stringWithFormat:@"idle: 25s done, powered=%u samples sawPoweredOn=%d", lastPowered, sawPoweredOn]);
-    if (queues.count && pool.count && pso) {
-        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
-        add([NSString stringWithFormat:@"idle: wake submit status=%ld", s]);
-        for (int i = 0; i < 10; ++i) {
-            usleep(20 * 1000);
-            uint8_t flags[0x20] = {0};
-            krw_kreadbuf(handoffVA + 0x638, flags, 0x20);
-            add([NSString stringWithFormat:@"idle: post-wake +%dms powered=%u gate=%u", (i + 1) * 20, flags[0], flags[0x10]]);
+    /* Wake test: reopen clients + submit, watch powered flag flip back. */
+    ProbeChurnState st2;
+    if (ProbeChurnStart(&st2, add)) {
+        NSArray<id<MTLCommandQueue>>* q2 = (__bridge NSArray<id<MTLCommandQueue>>*)st2.queuesPtr;
+        NSArray<id<MTLBuffer>>* p2 = (__bridge NSArray<id<MTLBuffer>>*)st2.poolPtr;
+        id<MTLComputePipelineState> pso2 = (__bridge id<MTLComputePipelineState>)st2.psoPtr;
+        if (q2.count && p2.count && pso2) {
+            long s = ProbeMetalSubmitOnce(q2[0], p2[0], pso2);
+            add([NSString stringWithFormat:@"idle: wake submit status=%ld", s]);
+            for (int i = 0; i < 12; ++i) {
+                usleep(20 * 1000);
+                uint8_t flags[0x20] = {0};
+                krw_kreadbuf(handoffVA + 0x638, flags, 0x20);
+                add([NSString stringWithFormat:@"idle: post-wake +%dms powered=%u gate=%u", (i + 1) * 20, flags[0], flags[0x10]]);
+            }
         }
+        ProbeChurnStop(&st2);
     }
-    ProbeChurnStop(&st);
 }
 
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
