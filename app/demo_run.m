@@ -15,10 +15,37 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <pthread.h>
+#import <stdarg.h>
+#import <stdint.h>
 #import <stdio.h>
+#import <stdlib.h>
 #import <string.h>
+#import <sys/stat.h>
 #import <time.h>
 #import <unistd.h>
+
+static void ProbeHelperAppend(char* report, size_t capacity, size_t* length, const char* format, ...) {
+    if (!report || !length || *length >= capacity) return;
+    va_list args;
+    va_start(args, format);
+    int written = vsnprintf(report + *length, capacity - *length, format, args);
+    va_end(args);
+    if (written < 0) return;
+    size_t add = (size_t)written;
+    if (add >= capacity - *length) add = capacity - *length - 1;
+    *length += add;
+}
+
+static int ProbeHelperWriteProbe(const char* path, const char* text) {
+    errno = 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return errno ? errno : -1;
+    size_t len = strlen(text);
+    ssize_t n = write(fd, text, len);
+    int result = (n == (ssize_t)len) ? 0 : (errno ? errno : -2);
+    close(fd);
+    return result;
+}
 
 __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     int argc = *_NSGetArgc();
@@ -30,11 +57,82 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     os_log(OS_LOG_DEFAULT, "ROOT_HELPER_CONSTRUCTOR uid=%{public}d euid=%{public}d gid=%{public}d pid=%{public}d argc=%{public}d", getuid(), geteuid(), getgid(), getpid(), argc);
     int fd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { write(fd, status, strlen(status)); close(fd); }
-    int rootFd = open("/private/var/root/root_helper_proof.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (rootFd >= 0) { write(rootFd, status, strlen(status)); close(rootFd); }
-    int tmpFd = open("/tmp/root_helper_proof.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (tmpFd >= 0) { write(tmpFd, status, strlen(status)); close(tmpFd); }
-    os_log(OS_LOG_DEFAULT, "ROOT_HELPER_WRITES output_fd=%{public}d root_fd=%{public}d tmp_fd=%{public}d", fd, rootFd, tmpFd);
+
+    char docsDir[1024] = {0};
+    strlcpy(docsDir, outputPath, sizeof(docsDir));
+    char* lastSlash = strrchr(docsDir, '/');
+    if (lastSlash) *lastSlash = '\0';
+
+    static const char* const tokenNames[] = {
+        "tok_root_all_rw", "tok_jb_rw", "tok_root_rw", "tok_tmp_rw", "tok_mobile_rw", "tok_jb_exec"
+    };
+    int64_t (*consumeFn)(const char*) = (int64_t (*)(const char*))(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_extension_consume");
+    char report[8192] = {0};
+    size_t reportLen = 0;
+    ProbeHelperAppend(report, sizeof(report), &reportLen, "ROOT_HELPER_OK uid=%d euid=%d gid=%d pid=%d argc=%d\nconsume_fn=%d docs=%s\n",
+                      getuid(), geteuid(), getgid(), getpid(), argc, consumeFn != NULL, docsDir);
+    for (size_t i = 0; i < sizeof(tokenNames) / sizeof(tokenNames[0]); ++i) {
+        char tokenPath[1200] = {0};
+        snprintf(tokenPath, sizeof(tokenPath), "%s/%s", docsDir, tokenNames[i]);
+        errno = 0;
+        int tfd = open(tokenPath, O_RDONLY);
+        if (tfd < 0) {
+            ProbeHelperAppend(report, sizeof(report), &reportLen, "token %s: open_errno=%d\n", tokenNames[i], errno);
+            continue;
+        }
+        char token[4096] = {0};
+        ssize_t n = read(tfd, token, sizeof(token) - 1);
+        int readErrno = errno;
+        close(tfd);
+        if (n <= 0) {
+            ProbeHelperAppend(report, sizeof(report), &reportLen, "token %s: read_ret=%zd errno=%d\n", tokenNames[i], n, readErrno);
+            continue;
+        }
+        token[n] = '\0';
+        int64_t handle = -1;
+        int consumeErrno = 0;
+        if (consumeFn) {
+            errno = 0;
+            handle = consumeFn(token);
+            consumeErrno = errno;
+        }
+        ProbeHelperAppend(report, sizeof(report), &reportLen, "token %s: len=%zd handle=%lld errno=%d\n",
+                          tokenNames[i], n, (long long)handle, consumeErrno);
+    }
+
+    errno = 0;
+    int mkrc = mkdir("/private/var/jb", 0755);
+    int mkerr = errno;
+    ProbeHelperAppend(report, sizeof(report), &reportLen, "mkdir /private/var/jb rc=%d errno=%d\n", mkrc, mkerr);
+    int r;
+    r = ProbeHelperWriteProbe("/private/var/jb/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/jb/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/jb/.rc_probe");
+    r = ProbeHelperWriteProbe("/private/var/root/root_helper_proof.txt", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/root/root_helper_proof.txt rc=%d\n", r);
+    r = ProbeHelperWriteProbe("/private/var/root/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/root/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/root/.rc_probe");
+    r = ProbeHelperWriteProbe("/tmp/root_helper_proof.txt", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /tmp/root_helper_proof.txt rc=%d\n", r);
+    r = ProbeHelperWriteProbe("/tmp/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /tmp/.rc_probe rc=%d\n", r); if (r == 0) unlink("/tmp/.rc_probe");
+    r = ProbeHelperWriteProbe("/private/var/mobile/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/.rc_probe");
+    r = ProbeHelperWriteProbe("/private/var/mobile/Library/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/Library/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/Library/.rc_probe");
+
+    errno = 0;
+    int sysret = system("/usr/bin/id > /private/var/jb/.rc_id.txt 2>&1");
+    ProbeHelperAppend(report, sizeof(report), &reportLen, "system id rc=%d errno=%d\n", sysret, errno);
+    errno = 0;
+    int idfd = open("/private/var/jb/.rc_id.txt", O_RDONLY);
+    if (idfd >= 0) {
+        char idbuf[256] = {0};
+        ssize_t n = read(idfd, idbuf, sizeof(idbuf) - 1);
+        close(idfd);
+        if (n > 0) {
+            for (ssize_t k = 0; k < n; ++k) if (idbuf[k] == '\n') idbuf[k] = ' ';
+            ProbeHelperAppend(report, sizeof(report), &reportLen, "id_out=%s\n", idbuf);
+        }
+    } else {
+        ProbeHelperAppend(report, sizeof(report), &reportLen, "id_out open_errno=%d\n", errno);
+    }
+
+    os_log(OS_LOG_DEFAULT, "ROOT_HELPER_REPORT %{public}s", report);
+    int outfd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (outfd >= 0) { write(outfd, report, reportLen); close(outfd); }
     _exit(0);
 }
 
