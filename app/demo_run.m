@@ -73,7 +73,7 @@ static NSString* ProbeRead(NSString* label, uint64_t unslid, uint64_t slide, siz
 
 static void ProbeMetalWorkload(NSString* tag, id<MTLDevice> device, void (^add)(NSString*)) {
     @autoreleasepool {
-        MTLCommandQueue* queue = [device newCommandQueue];
+        id<MTLCommandQueue> queue = [device newCommandQueue];
         add([NSString stringWithFormat:@"%@ queue=%p", tag, (__bridge void*)queue]);
         id<MTLBuffer> source = [device newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];
         id<MTLBuffer> dest = [device newBufferWithLength:(1u << 20) options:MTLResourceStorageModeShared];

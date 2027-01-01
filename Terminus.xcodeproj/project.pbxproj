@@ -358,6 +358,8 @@
 					"$(inherited)",
 					"-lcompression",
 					"-lz",
+					"-framework",
+					Metal,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.forcequit.demo.probe;
 				PRODUCT_NAME = Terminus;
@@ -391,6 +393,8 @@
 					"$(inherited)",
 					"-lcompression",
 					"-lz",
+					"-framework",
+					Metal,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.forcequit.demo.probe;
 				PRODUCT_NAME = Terminus;
