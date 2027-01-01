@@ -899,6 +899,15 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     const char* launchdFlag = "-c";
     const char* launchdCmd = launchdCmdText.UTF8String;
     const char* dashProfile = "MobileBackup";
+    NSMutableArray<NSString*>* launchdExtraArgs = [NSMutableArray array];
+    NSString* launchdArgvPath = [helperDir stringByAppendingPathComponent:@"launchd-argv.txt"];
+    NSString* launchdArgvText = [NSString stringWithContentsOfFile:launchdArgvPath encoding:NSUTF8StringEncoding error:nil];
+    if (launchdArgvText.length) {
+        for (NSString* rawLine in [launchdArgvText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            NSString* trimmedLine = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (trimmedLine.length && launchdExtraArgs.count < 8) [launchdExtraArgs addObject:trimmedLine];
+        }
+    }
     uint64_t issueFileFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
     uint64_t strlenFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "strlen");
     uint64_t mkdirFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mkdir");
@@ -921,6 +930,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     size_t exeOff = 0, arg0Off = 0, arg1Off = 0, arg2Off = 0, env0Off = 0, env1Off = 0, env2Off = 0;
     size_t sbProfileOff = 0, sbContainerOff = 0, sbPolicyOff = 0;
     size_t dashShellOff = 0, dashFlagOff = 0, dashCmdOff = 0, dashProfileOff = 0;
+    size_t launchdArgOff[8] = {0};
     size_t tokenClassOff[RCTokenCount] = {0}, tokenPathOff[RCTokenCount] = {0}, tokenFileOff[RCTokenCount] = {0};
     BOOL spawnStringsOK =
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, executable.fileSystemRepresentation, &exeOff) &&
@@ -937,6 +947,9 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdFlag, &dashFlagOff) &&
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdCmd, &dashCmdOff) &&
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, dashProfile, &dashProfileOff);
+    for (NSUInteger li = 0; spawnStringsOK && li < launchdExtraArgs.count; ++li) {
+        spawnStringsOK = RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdExtraArgs[li].UTF8String, &launchdArgOff[li]);
+    }
     for (int i = 0; spawnStringsOK && i < RCTokenCount; ++i) {
         NSString* tokenFile = [helperDir stringByAppendingPathComponent:[NSString stringWithUTF8String:tokenNames[i]]];
         const char* tokenFilePath = tokenFile.fileSystemRepresentation;
@@ -955,7 +968,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     size_t sbAttrsOff = (attrCellOff + 16 + 15) & ~(size_t)15;
     size_t sbAttrsSize = 0x2000; // sizeof(struct sandbox_spawnattrs) fixed at 8192 bytes
     size_t dashArgvOff = (sbAttrsOff + sbAttrsSize + 7) & ~(size_t)7;
-    size_t dashPidOff = dashArgvOff + 4 * sizeof(uint64_t);
+    size_t dashPidOff = dashArgvOff + 10 * sizeof(uint64_t);
     size_t dashAttrCellOff = dashPidOff + 16;
     size_t dashSbAttrsOff = (dashAttrCellOff + 16 + 15) & ~(size_t)15;
     size_t dashSbAttrsSize = 0x2000;
@@ -980,9 +993,14 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     envpTable[2] = remoteBuffer + env2Off;
     envpTable[3] = 0;
     dashArgvTable[0] = remoteBuffer + dashShellOff;
-    dashArgvTable[1] = remoteBuffer + dashFlagOff;
-    dashArgvTable[2] = remoteBuffer + dashCmdOff;
-    dashArgvTable[3] = 0;
+    if (launchdExtraArgs.count > 0) {
+        for (NSUInteger li = 0; li < launchdExtraArgs.count; ++li) dashArgvTable[1 + li] = remoteBuffer + launchdArgOff[li];
+        dashArgvTable[1 + launchdExtraArgs.count] = 0;
+    } else {
+        dashArgvTable[1] = remoteBuffer + dashFlagOff;
+        dashArgvTable[2] = remoteBuffer + dashCmdOff;
+        dashArgvTable[3] = 0;
+    }
     for (size_t offset = 0; offset < spawnAllocSize; offset += RCProofChunkSize) {
         uint64_t savedRegisters[RCProofRegisterCount] = {0};
         size_t amount = MIN(sizeof(savedRegisters), spawnAllocSize - offset);
