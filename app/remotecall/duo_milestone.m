@@ -824,7 +824,12 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     if (written != messageLength || closed != 0) return RCFail(error, 182, @"remote root write or close mismatch");
 
     uint64_t posixSpawnFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawn");
-    if (!posixSpawnFn) return RCFail(error, 164, @"root proof posix_spawn symbol was unavailable");
+    uint64_t attrInitFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_init");
+    uint64_t setPersonaFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_np");
+    uint64_t setPersonaUidFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_uid_np");
+    uint64_t setPersonaGidFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_gid_np");
+    if (!posixSpawnFn || !attrInitFn || !setPersonaFn || !setPersonaUidFn || !setPersonaGidFn)
+        return RCFail(error, 164, @"root proof posix_spawn/persona symbols were unavailable");
     NSString* helperOutput = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"helper-status.txt"];
     NSString* executable = [NSBundle.mainBundle executablePath];
     if (!executable.length || !helperOutput.length) return RCFail(error, 183, @"root helper paths were unavailable");
@@ -848,7 +853,8 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     size_t argvOff = alignedLength;
     size_t envpOff = argvOff + 4 * sizeof(uint64_t);
     size_t pidOff = envpOff + 3 * sizeof(uint64_t);
-    size_t spawnBufferSize = pidOff + 16;
+    size_t attrCellOff = pidOff + 16;
+    size_t spawnBufferSize = attrCellOff + 16;
     size_t spawnAllocSize = ((spawnBufferSize + RCProofChunkSize - 1) / RCProofChunkSize) * RCProofChunkSize;
     uint64_t remoteBuffer = 0;
     arguments[0] = spawnAllocSize + RCProofJmpHeadroom;
@@ -877,16 +883,35 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
         }
     }
     free(spawnImage);
+    uint64_t attrInitResult = UINT64_MAX, personaResult = UINT64_MAX, personaUidResult = UINT64_MAX, personaGidResult = UINT64_MAX;
+    arguments[0] = remoteBuffer + attrCellOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, attrInitFn, arguments, 1, NULL, 0, &attrInitResult, error, @"spawn-attr-init"))
+        return NO;
+    if (attrInitResult == 0) {
+        arguments[0] = remoteBuffer + attrCellOff;
+        arguments[1] = 99; // POSIX_SPAWN_PERSONA_OVERRIDE / kPersonaOverride
+        arguments[2] = 1;  // POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setPersonaFn, arguments, 3, NULL, 0, &personaResult, error, @"spawn-persona"))
+            return NO;
+        arguments[0] = remoteBuffer + attrCellOff;
+        arguments[1] = 0;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setPersonaUidFn, arguments, 2, NULL, 0, &personaUidResult, error, @"spawn-persona-uid"))
+            return NO;
+        arguments[0] = remoteBuffer + attrCellOff;
+        arguments[1] = 0;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setPersonaGidFn, arguments, 2, NULL, 0, &personaGidResult, error, @"spawn-persona-gid"))
+            return NO;
+    }
     uint64_t spawnResult = UINT64_MAX;
     arguments[0] = remoteBuffer + pidOff;
     arguments[1] = remoteBuffer + exeOff;
     arguments[2] = 0;
-    arguments[3] = 0;
+    arguments[3] = (attrInitResult == 0 && personaResult == 0) ? remoteBuffer + attrCellOff : 0;
     arguments[4] = remoteBuffer + argvOff;
     arguments[5] = remoteBuffer + envpOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &spawnResult, error, @"spawn-posix_spawn"))
         return NO;
-    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s status=%@ ret=%llu", executable, arg1, helperOutput, spawnResult);
+    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s attr_init=%llu persona=%llu uid=%llu gid=%llu status=%@ ret=%llu", executable, arg1, attrInitResult, personaResult, personaUidResult, personaGidResult, helperOutput, spawnResult);
     if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
     return YES;
 }
