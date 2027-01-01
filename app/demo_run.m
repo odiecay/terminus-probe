@@ -635,6 +635,52 @@ static void ProbeRunChurn(uint64_t slide, BOOL doStorm, void (^add)(NSString*)) 
     add(ProbeRead(@"iouat_debug(final)", kProbeIOUATDebug, slide, 8));
 }
 
+static void ProbeRunDeath(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t debugAddr = kProbeIOUATDebug + slide;
+    uint64_t oldWord = 0;
+    if (!ProbeReadU64(debugAddr, &oldWord)) {
+        add([NSString stringWithFormat:@"death: iouat_debug read failed err=%@", krw_last_error()]);
+        return;
+    }
+    uint64_t newWord = (oldWord & ~0xffffffffULL) | (uint64_t)((uint32_t)oldWord | 3u);
+    int wst = krw_kwrite64(debugAddr, newWord);
+    uint64_t check = 0;
+    ProbeReadU64(debugAddr, &check);
+    add([NSString stringWithFormat:@"death: iouat_debug old=%#llx new=%#llx write=%d readback=%#llx",
+         (unsigned long long)oldWord, (unsigned long long)newWord, wst, (unsigned long long)check]);
+    if (wst != KRWStatusOK || (uint32_t)check != ((uint32_t)oldWord | 3u)) return;
+
+    ProbeChurnState st;
+    if (!ProbeChurnStart(&st, add)) {
+        add(@"death: churn start failed");
+        return;
+    }
+    NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st.queuesPtr;
+    NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st.poolPtr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st.psoPtr;
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"death: metal submit status=%ld (registers context ID)", s]);
+    }
+    usleep(700 * 1000);
+    add(@"death: leaving iouat_debug=3; ProbeRun will krw_deinit then Swift exits the process to trigger task-gone cleanup");
+}
+
+static void ProbeRunReset(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t debugAddr = kProbeIOUATDebug + slide;
+    uint64_t oldWord = 0;
+    if (!ProbeReadU64(debugAddr, &oldWord)) {
+        add([NSString stringWithFormat:@"reset: iouat_debug read failed err=%@", krw_last_error()]);
+        return;
+    }
+    uint64_t newWord = oldWord & ~0xffffffffULL;
+    int wst = krw_kwrite64(debugAddr, newWord);
+    uint64_t check = 0;
+    ProbeReadU64(debugAddr, &check);
+    add([NSString stringWithFormat:@"reset: iouat_debug was=%#llx write=%d now=%#llx",
+         (unsigned long long)oldWord, wst, (unsigned long long)check]);
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -643,6 +689,8 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doMetal = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"metal"];
     BOOL doStorm = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"churn"];
     BOOL doChurn = doStorm || [probeMode isEqualToString:@"ctxid"];
+    BOOL doDeath = [probeMode isEqualToString:@"death"];
+    BOOL doReset = [probeMode isEqualToString:@"reset"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -715,6 +763,12 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
 
       if (doChurn) {
         ProbeRunChurn(info.kernelSlide, doStorm, add);
+      }
+      if (doDeath) {
+        ProbeRunDeath(info.kernelSlide, add);
+      }
+      if (doReset) {
+        ProbeRunReset(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);

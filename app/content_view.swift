@@ -39,6 +39,8 @@ struct ContentView: View {
             else if automatic("--probe-metal") { runProbe(mode: "metal") }
             else if automatic("--probe-churn") { runProbe(mode: "churn") }
             else if automatic("--probe-ctxid") { runProbe(mode: "ctxid") }
+            else if automatic("--probe-death") { runProbe(mode: "death") }
+            else if automatic("--probe-reset") { runProbe(mode: "reset") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }
@@ -65,6 +67,10 @@ struct ContentView: View {
                 status = success ? "PROBE COMPLETE (\(mode))" : "PROBE FAILED (\(mode))"
                 report = text
                 UIApplication.shared.isIdleTimerDisabled = false
+                if success && mode == "death" {
+                    // KRW is already deinitialized by ProbeRun; exit cleanly so the kernel tears down our task.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { exit(0) }
+                }
             }
         }
     }
