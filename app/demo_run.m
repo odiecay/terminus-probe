@@ -681,6 +681,64 @@ static void ProbeRunReset(uint64_t slide, void (^add)(NSString*)) {
          (unsigned long long)oldWord, wst, (unsigned long long)check]);
 }
 
+static void ProbeRunIdle(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t handoffVA = 0;
+    if (!ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA) || !handoffVA) {
+        add(@"idle: handoff pointer unavailable");
+        return;
+    }
+    add([NSString stringWithFormat:@"idle: handoff @%#llx", (unsigned long long)handoffVA]);
+    ProbeChurnState st;
+    if (!ProbeChurnStart(&st, add)) {
+        add(@"idle: churn start failed");
+        return;
+    }
+    NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st.queuesPtr;
+    NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st.poolPtr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st.psoPtr;
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"idle: initial submit status=%ld", s]);
+    }
+    unsigned lastPowered = 0xffffffffu, lastGate = 0xffffffffu;
+    uint32_t lastActive = 0xffffffffu;
+    int sawPoweredOn = 0;
+    const int totalTicks = 125; /* 125 * 200ms = 25s */
+    for (int tick = 1; tick <= totalTicks; ++tick) {
+        usleep(200 * 1000);
+        uint8_t flags[0x30] = {0};
+        uint32_t active = 0xffffffffu;
+        uint64_t w630 = 0;
+        krw_kreadbuf(handoffVA + 0x18, &active, 4);
+        krw_kreadbuf(handoffVA + 0x630, &w630, 8);
+        krw_kreadbuf(handoffVA + 0x638, flags, 0x20);
+        unsigned powered = flags[0];
+        unsigned gate = flags[0x10];
+        int changed = (powered != lastPowered) || (gate != lastGate) || (active != lastActive);
+        if (changed || tick == 1 || (tick % 10) == 0) {
+            add([NSString stringWithFormat:@"idle: t=%dms powered=%u gate=%u active=%#x w630=%#llx",
+                 tick * 200, powered, gate, active, (unsigned long long)w630]);
+        }
+        if (powered) sawPoweredOn++;
+        lastPowered = powered;
+        lastGate = gate;
+        lastActive = active;
+        /* At t=10s, if still not idle, leave it alone; the 25s loop checks the full window. */
+    }
+    add([NSString stringWithFormat:@"idle: 25s done, powered=%u samples sawPoweredOn=%d", lastPowered, sawPoweredOn]);
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"idle: wake submit status=%ld", s]);
+        for (int i = 0; i < 10; ++i) {
+            usleep(20 * 1000);
+            uint8_t flags[0x20] = {0};
+            krw_kreadbuf(handoffVA + 0x638, flags, 0x20);
+            add([NSString stringWithFormat:@"idle: post-wake +%dms powered=%u gate=%u", (i + 1) * 20, flags[0], flags[0x10]]);
+        }
+    }
+    ProbeChurnStop(&st);
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -691,6 +749,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doChurn = doStorm || [probeMode isEqualToString:@"ctxid"];
     BOOL doDeath = [probeMode isEqualToString:@"death"];
     BOOL doReset = [probeMode isEqualToString:@"reset"];
+    BOOL doIdle = [probeMode isEqualToString:@"idle"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -769,6 +828,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doReset) {
         ProbeRunReset(info.kernelSlide, add);
+      }
+      if (doIdle) {
+        ProbeRunIdle(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
