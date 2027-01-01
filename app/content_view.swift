@@ -54,6 +54,7 @@ struct ContentView: View {
             else if automatic("--probe-pte") { runProbe(mode: "pte") }
             else if automatic("--probe-nocopy") { runProbe(mode: "nocopy") }
             else if automatic("--probe-root") { runProbe(mode: "root") }
+            else if automatic("--probe-sbx") { runProbe(mode: "sbx") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }
