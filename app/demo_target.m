@@ -175,7 +175,7 @@ BOOL RCDemoResolveWorkerThreadForProc(uint64_t proc, uint64_t* taskOut, uint64_t
                 firstTro = tro;
                 firstCtid = ctid;
             }
-            if (rawIndex > 0 && ctid > bestCtid) {
+            if (rawIndex > 0 && !bestThread) {
                 bestThread = cur;
                 bestTro = tro;
                 bestCtid = ctid;
