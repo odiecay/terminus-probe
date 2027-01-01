@@ -15,14 +15,18 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <pthread.h>
+#import <spawn.h>
 #import <stdarg.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/wait.h>
 #import <time.h>
 #import <unistd.h>
+
+extern char** environ;
 
 static void ProbeHelperAppend(char* report, size_t capacity, size_t* length, const char* format, ...) {
     if (!report || !length || *length >= capacity) return;
@@ -113,9 +117,19 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     r = ProbeHelperWriteProbe("/private/var/mobile/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/.rc_probe");
     r = ProbeHelperWriteProbe("/private/var/mobile/Library/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/Library/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/Library/.rc_probe");
 
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/private/var/jb/.rc_id.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    char* const idArgv[] = { "/usr/bin/id", NULL };
+    pid_t idChild = -1;
     errno = 0;
-    int sysret = system("/usr/bin/id > /private/var/jb/.rc_id.txt 2>&1");
-    ProbeHelperAppend(report, sizeof(report), &reportLen, "system id rc=%d errno=%d\n", sysret, errno);
+    int spawnRet = posix_spawn(&idChild, "/usr/bin/id", &actions, NULL, idArgv, environ);
+    int spawnErrno = errno;
+    posix_spawn_file_actions_destroy(&actions);
+    int idWait = -1;
+    if (spawnRet == 0) waitpid(idChild, &idWait, 0);
+    ProbeHelperAppend(report, sizeof(report), &reportLen, "spawn /usr/bin/id ret=%d errno=%d pid=%d wait=%d\n", spawnRet, spawnErrno, (int)idChild, idWait);
     errno = 0;
     int idfd = open("/private/var/jb/.rc_id.txt", O_RDONLY);
     if (idfd >= 0) {
