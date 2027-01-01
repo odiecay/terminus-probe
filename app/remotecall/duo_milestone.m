@@ -828,8 +828,15 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     uint64_t setPersonaFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_np");
     uint64_t setPersonaUidFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_uid_np");
     uint64_t setPersonaGidFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_persona_gid_np");
-    if (!posixSpawnFn || !attrInitFn || !setPersonaFn || !setPersonaUidFn || !setPersonaGidFn)
-        return RCFail(error, 164, @"root proof posix_spawn/persona symbols were unavailable");
+    uint64_t setMacPolicyInfoFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawnattr_setmacpolicyinfo_np");
+    uint64_t sbAttrsInitFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_spawnattrs_init");
+    uint64_t sbAttrsSetProfileFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_spawnattrs_setprofilename");
+    uint64_t sbAttrsSetContainerFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_spawnattrs_setcontainer");
+    if (!posixSpawnFn || !attrInitFn || !setPersonaFn || !setPersonaUidFn || !setPersonaGidFn ||
+        !setMacPolicyInfoFn || !sbAttrsInitFn || !sbAttrsSetProfileFn || !sbAttrsSetContainerFn)
+        return RCFail(error, 164, [NSString stringWithFormat:@"root proof spawn symbols unavailable: spawn=%d attr=%d persona=%d/%d/%d mac=%d sb=%d/%d/%d",
+            posixSpawnFn != 0, attrInitFn != 0, setPersonaFn != 0, setPersonaUidFn != 0, setPersonaGidFn != 0,
+            setMacPolicyInfoFn != 0, sbAttrsInitFn != 0, sbAttrsSetProfileFn != 0, sbAttrsSetContainerFn != 0]);
     NSString* helperOutput = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"helper-status.txt"];
     NSString* executable = [NSBundle.mainBundle executablePath];
     if (!executable.length || !helperOutput.length) return RCFail(error, 183, @"root helper paths were unavailable");
@@ -838,23 +845,32 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     const char* arg2 = helperOutput.fileSystemRepresentation;
     const char* env0 = "HOME=/private/var/root";
     const char* env1 = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+    const char* sbProfile = "quicklookd";
+    const char* sbContainer = "/";
+    const char* sbPolicy = "Sandbox";
 
     char spawnTable[0x800] = {0};
     size_t spawnLength = 0;
     size_t exeOff = 0, arg0Off = 0, arg1Off = 0, arg2Off = 0, env0Off = 0, env1Off = 0;
+    size_t sbProfileOff = 0, sbContainerOff = 0, sbPolicyOff = 0;
     if (!RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, executable.fileSystemRepresentation, &exeOff) ||
         !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg0, &arg0Off) ||
         !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg1, &arg1Off) ||
         !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg2, &arg2Off) ||
         !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, env0, &env0Off) ||
-        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, env1, &env1Off))
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, env1, &env1Off) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, sbProfile, &sbProfileOff) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, sbContainer, &sbContainerOff) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, sbPolicy, &sbPolicyOff))
         return RCFail(error, 183, @"root helper spawn table is too large");
     size_t alignedLength = (spawnLength + 7) & ~(size_t)7;
     size_t argvOff = alignedLength;
     size_t envpOff = argvOff + 4 * sizeof(uint64_t);
     size_t pidOff = envpOff + 3 * sizeof(uint64_t);
     size_t attrCellOff = pidOff + 16;
-    size_t spawnBufferSize = attrCellOff + 16;
+    size_t sbAttrsOff = (attrCellOff + 16 + 15) & ~(size_t)15;
+    size_t sbAttrsSize = 0x2000; // sizeof(struct sandbox_spawnattrs) fixed at 8192 bytes
+    size_t spawnBufferSize = sbAttrsOff + sbAttrsSize;
     size_t spawnAllocSize = ((spawnBufferSize + RCProofChunkSize - 1) / RCProofChunkSize) * RCProofChunkSize;
     uint64_t remoteBuffer = 0;
     arguments[0] = spawnAllocSize + RCProofJmpHeadroom;
@@ -884,6 +900,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     }
     free(spawnImage);
     uint64_t attrInitResult = UINT64_MAX, personaResult = UINT64_MAX, personaUidResult = UINT64_MAX, personaGidResult = UINT64_MAX;
+    uint64_t sbProfileResult = UINT64_MAX, sbContainerResult = UINT64_MAX, sbMacResult = UINT64_MAX;
     arguments[0] = remoteBuffer + attrCellOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, attrInitFn, arguments, 1, NULL, 0, &attrInitResult, error, @"spawn-attr-init"))
         return NO;
@@ -901,17 +918,34 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
         arguments[1] = 0;
         if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setPersonaGidFn, arguments, 2, NULL, 0, &personaGidResult, error, @"spawn-persona-gid"))
             return NO;
+        arguments[0] = remoteBuffer + sbAttrsOff;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsInitFn, arguments, 1, NULL, 0, NULL, error, @"spawn-sbattrs-init"))
+            return NO;
+        arguments[0] = remoteBuffer + sbAttrsOff;
+        arguments[1] = remoteBuffer + sbProfileOff;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsSetProfileFn, arguments, 2, NULL, 0, &sbProfileResult, error, @"spawn-sbattrs-profile"))
+            return NO;
+        arguments[0] = remoteBuffer + sbAttrsOff;
+        arguments[1] = remoteBuffer + sbContainerOff;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsSetContainerFn, arguments, 2, NULL, 0, &sbContainerResult, error, @"spawn-sbattrs-container"))
+            return NO;
+        arguments[0] = remoteBuffer + attrCellOff;
+        arguments[1] = remoteBuffer + sbPolicyOff;
+        arguments[2] = remoteBuffer + sbAttrsOff;
+        arguments[3] = sbAttrsSize;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setMacPolicyInfoFn, arguments, 4, NULL, 0, &sbMacResult, error, @"spawn-sbattrs-macpolicy"))
+            return NO;
     }
     uint64_t spawnResult = UINT64_MAX;
     arguments[0] = remoteBuffer + pidOff;
     arguments[1] = remoteBuffer + exeOff;
     arguments[2] = 0;
-    arguments[3] = (attrInitResult == 0 && personaResult == 0) ? remoteBuffer + attrCellOff : 0;
+    arguments[3] = (attrInitResult == 0 && personaResult == 0 && sbMacResult == 0) ? remoteBuffer + attrCellOff : 0;
     arguments[4] = remoteBuffer + argvOff;
     arguments[5] = remoteBuffer + envpOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &spawnResult, error, @"spawn-posix_spawn"))
         return NO;
-    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s attr_init=%llu persona=%llu uid=%llu gid=%llu status=%@ ret=%llu", executable, arg1, attrInitResult, personaResult, personaUidResult, personaGidResult, helperOutput, spawnResult);
+    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s attr_init=%llu persona=%llu uid=%llu gid=%llu sb_profile_ret=%llu sb_container_ret=%llu sb_macret=%llu sb_size=%zu status=%@ ret=%llu", executable, arg1, attrInitResult, personaResult, personaUidResult, personaGidResult, sbProfileResult, sbContainerResult, sbMacResult, sbAttrsSize, helperOutput, spawnResult);
     if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
     return YES;
 }

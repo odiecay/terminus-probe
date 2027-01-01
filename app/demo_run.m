@@ -27,10 +27,14 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     const char* outputPath = (argc >= 3 && argv[2]) ? argv[2] : "/tmp/root_helper_status.txt";
     char status[512] = {0};
     snprintf(status, sizeof(status), "ROOT_HELPER_OK uid=%d euid=%d gid=%d pid=%d argc=%d\n", getuid(), geteuid(), getgid(), getpid(), argc);
+    os_log(OS_LOG_DEFAULT, "ROOT_HELPER_CONSTRUCTOR uid=%{public}d euid=%{public}d gid=%{public}d pid=%{public}d argc=%{public}d", getuid(), geteuid(), getgid(), getpid(), argc);
     int fd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) { write(fd, status, strlen(status)); close(fd); }
     int rootFd = open("/private/var/root/root_helper_proof.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (rootFd >= 0) { write(rootFd, status, strlen(status)); close(rootFd); }
+    int tmpFd = open("/tmp/root_helper_proof.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tmpFd >= 0) { write(tmpFd, status, strlen(status)); close(tmpFd); }
+    os_log(OS_LOG_DEFAULT, "ROOT_HELPER_WRITES output_fd=%{public}d root_fd=%{public}d tmp_fd=%{public}d", fd, rootFd, tmpFd);
     _exit(0);
 }
 
