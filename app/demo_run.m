@@ -51,6 +51,22 @@ static int ProbeHelperWriteProbe(const char* path, const char* text) {
     return result;
 }
 
+static int ProbeCopySmallFile(const char* source, const char* destination) {
+    int in = open(source, O_RDONLY);
+    if (in < 0) return -(errno ? errno : -1);
+    char buffer[4096];
+    ssize_t n = read(in, buffer, sizeof(buffer));
+    int readErrno = errno;
+    close(in);
+    if (n < 0) return -(readErrno ? readErrno : EIO);
+    int out = open(destination, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) return -(errno ? errno : -1);
+    ssize_t w = write(out, buffer, (size_t)n);
+    int writeErrno = errno;
+    close(out);
+    return (w == n) ? 0 : -(writeErrno ? writeErrno : EIO);
+}
+
 typedef struct __attribute__((packed)) {
     uint8_t type;
     uint8_t reserved[3];
@@ -271,6 +287,34 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
         }
         ProbeHelperAppend(report, sizeof(report), &reportLen, "token %s: len=%zd handle=%lld errno=%d\n",
                           tokenNames[i], n, (long long)handle, consumeErrno);
+    }
+
+    char sileoContainer[1024] = {0};
+    char sileoContainerFile[1200] = {0};
+    snprintf(sileoContainerFile, sizeof(sileoContainerFile), "%s/sileo-container.txt", docsDir);
+    int sileoContainerFd = open(sileoContainerFile, O_RDONLY);
+    if (sileoContainerFd >= 0) {
+        ssize_t containerLen = read(sileoContainerFd, sileoContainer, sizeof(sileoContainer) - 1);
+        close(sileoContainerFd);
+        if (containerLen > 0) {
+            sileoContainer[containerLen] = '\0';
+            while (containerLen > 0 && (sileoContainer[containerLen - 1] == '\n' || sileoContainer[containerLen - 1] == '\r' ||
+                                        sileoContainer[containerLen - 1] == ' ' || sileoContainer[containerLen - 1] == '\t')) {
+                sileoContainer[--containerLen] = '\0';
+            }
+            int copied = 0, copyErrors = 0;
+            for (size_t i = 0; i < sizeof(tokenNames) / sizeof(tokenNames[0]); ++i) {
+                char src[1200] = {0}, dst[1600] = {0};
+                snprintf(src, sizeof(src), "%s/%s", docsDir, tokenNames[i]);
+                snprintf(dst, sizeof(dst), "%s/Documents/%s", sileoContainer, tokenNames[i]);
+                if (ProbeCopySmallFile(src, dst) == 0) copied++; else copyErrors++;
+            }
+            ProbeHelperAppend(report, sizeof(report), &reportLen, "sileo_tokens: container=%s copied=%d errors=%d\n", sileoContainer, copied, copyErrors);
+        } else {
+            ProbeHelperAppend(report, sizeof(report), &reportLen, "sileo_tokens: empty_container_file\n");
+        }
+    } else {
+        ProbeHelperAppend(report, sizeof(report), &reportLen, "sileo_tokens: no_container_file errno=%d\n", errno);
     }
 
     char stagePath[1200] = {0};
