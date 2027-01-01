@@ -1281,7 +1281,7 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
                 ((uint32_t*)pg)[0] = 0x44440000u + (uint32_t)i;
             }
             add([NSString stringWithFormat:@"stale: user pages=%d mmap=%p filled", kUserPages, userRegion]);
-            dumpStale(@"after-512-user-pages");
+            dumpStaleAt(@"after-512-user-pages", delta);
 
             /* Phase 2b: force page-table page allocations with a big sparse mapping + touches. */
             size_t bigSize = 64u * 1024u * 1024u;
@@ -1290,14 +1290,14 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
                 for (size_t off = 0; off < bigSize; off += 32u * 1024u * 1024u) big[off] = 0x55;
                 big[bigSize - 1] = 0x55;
                 add([NSString stringWithFormat:@"stale: big mmap=%p size=%zu touched", big, bigSize]);
-                dumpStale(@"after-big-mmap");
+                dumpStaleAt(@"after-big-mmap", delta);
             }
             /* Phase 2c: more user pages with second mmap. */
             uint8_t* region2 = mmap(NULL, 1024u * 0x4000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (region2 != MAP_FAILED) {
                 for (int i = 0; i < 1024; ++i) region2[(size_t)i * 0x4000u] = 0x66;
                 add([NSString stringWithFormat:@"stale: region2 mmap=%p 1024 pages touched", region2]);
-                dumpStale(@"after-region2");
+                dumpStaleAt(@"after-region2", delta);
             }
         }
     }
