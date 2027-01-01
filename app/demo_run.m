@@ -1152,7 +1152,8 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
         NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
                          "kernel void touch(device uint *b [[buffer(0)]], constant uint &idx [[buffer(1)]], constant uint &val [[buffer(2)]]) { b[idx] = val; }\n"
                          "kernel void poke(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], constant uint &val [[buffer(2)]], device uint *out [[buffer(3)]]) { device uint *p = (device uint *)((device char *)b + delta); *p = val; out[0] = *p; }\n"
-                         "kernel void peek(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); out[0] = *p; }\n";
+                         "kernel void peek(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); out[0] = *p; }\n"
+                         "kernel void dump16k(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); for (uint i = 0; i < 4096; ++i) out[i] = p[i]; }\n";
         NSError* err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
         if (!lib) {
@@ -1162,10 +1163,12 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
         id<MTLFunction> touchFn = [lib newFunctionWithName:@"touch"];
         id<MTLFunction> pokeFn = [lib newFunctionWithName:@"poke"];
         id<MTLFunction> peekFn = [lib newFunctionWithName:@"peek"];
+        id<MTLFunction> dumpFn = [lib newFunctionWithName:@"dump16k"];
         id<MTLComputePipelineState> touchPso = touchFn ? [dev newComputePipelineStateWithFunction:touchFn error:nil] : nil;
         id<MTLComputePipelineState> pokePso = pokeFn ? [dev newComputePipelineStateWithFunction:pokeFn error:nil] : nil;
         id<MTLComputePipelineState> peekPso = peekFn ? [dev newComputePipelineStateWithFunction:peekFn error:nil] : nil;
-        if (!touchPso || !pokePso || !peekPso) {
+        id<MTLComputePipelineState> dumpPso = dumpFn ? [dev newComputePipelineStateWithFunction:dumpFn error:nil] : nil;
+        if (!touchPso || !pokePso || !peekPso || !dumpPso) {
             add(@"stale: pipeline creation failed");
             return;
         }
@@ -1233,8 +1236,33 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
                  ((const uint32_t*)outBuf.contents)[0]]);
         }
 
-        /* Phase 2: allocate anonymous user pages (no new MTLBuffers => victim GVA is not remapped).
-           If the freed victim PA is reused for one of these pages, the stale GPU translation reaches it. */
+        /* Dump the whole 16 KiB page behind the released GVA and summarize non-zero words. */
+        void (^dumpStale)(NSString*) = ^(NSString* tag) {
+            id<MTLCommandBuffer> dcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> denc = [dcb computeCommandEncoder];
+            [denc setComputePipelineState:dumpPso];
+            [denc setBuffer:keeper offset:0 atIndex:0];
+            [denc setBytes:&delta length:sizeof(delta) atIndex:1];
+            [denc setBuffer:outBuf offset:0 atIndex:2];
+            [denc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [denc endEncoding];
+            [dcb commit];
+            [dcb waitUntilCompleted];
+            const uint32_t* w = (const uint32_t*)outBuf.contents;
+            int nz = 0;
+            NSMutableString* first = [NSMutableString string];
+            for (int i = 0; i < 4096; ++i) {
+                if (w[i]) {
+                    nz++;
+                    if (nz <= 10) [first appendFormat:@"[%d]=%08x ", i, w[i]];
+                }
+            }
+            add([NSString stringWithFormat:@"stale: dump %@ status=%ld nz=%d %@", tag, (long)dcb.status, nz, first]);
+        };
+
+        dumpStale(@"after-release");
+
+        /* Phase 2: allocate anonymous user pages (no new MTLBuffers => victim GVA is not remapped). */
         enum { kUserPages = 512 };
         const size_t pageSize = 0x4000;
         uint8_t* userRegion = mmap(NULL, (size_t)kUserPages * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1247,50 +1275,24 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
                 ((uint32_t*)pg)[0] = 0x44440000u + (uint32_t)i;
             }
             add([NSString stringWithFormat:@"stale: user pages=%d mmap=%p filled", kUserPages, userRegion]);
+            dumpStale(@"after-512-user-pages");
 
-            /* Phase 3: GPU peek through the released GVA. */
-            id<MTLCommandBuffer> rcb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
-            [renc setComputePipelineState:peekPso];
-            [renc setBuffer:keeper offset:0 atIndex:0];
-            [renc setBytes:&delta length:sizeof(delta) atIndex:1];
-            [renc setBuffer:outBuf offset:0 atIndex:2];
-            [renc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [renc endEncoding];
-            [rcb commit];
-            [rcb waitUntilCompleted];
-            uint32_t peekVal = ((const uint32_t*)outBuf.contents)[0];
-            add([NSString stringWithFormat:@"stale: phase3 peek status=%ld peek=%#x (user-pattern=%d)", (long)rcb.status, peekVal,
-                 (peekVal >= 0x44440000u && peekVal < 0x44440000u + (uint32_t)kUserPages) ? 1 : 0]);
-
-            /* Phase 4: GPU poke through the released GVA, then look for it in the user pages. */
-            uint32_t badval = 0xBAD0F00Du;
-            id<MTLCommandBuffer> bcb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> benc = [bcb computeCommandEncoder];
-            [benc setComputePipelineState:pokePso];
-            [benc setBuffer:keeper offset:0 atIndex:0];
-            [benc setBytes:&delta length:sizeof(delta) atIndex:1];
-            [benc setBytes:&badval length:sizeof(badval) atIndex:2];
-            [benc setBuffer:outBuf offset:0 atIndex:3];
-            [benc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [benc endEncoding];
-            [bcb commit];
-            [bcb waitUntilCompleted];
-            add([NSString stringWithFormat:@"stale: phase4 poke status=%ld out=%#x", (long)bcb.status,
-                 ((const uint32_t*)outBuf.contents)[0]]);
-
-            int hitPages = 0;
-            for (int i = 0; i < kUserPages; ++i) {
-                uint32_t* pg = (uint32_t*)(userRegion + (size_t)i * pageSize);
-                if (pg[0] != 0x44440000u + (uint32_t)i) {
-                    hitPages++;
-                    if (hitPages <= 6) {
-                        add([NSString stringWithFormat:@"stale: user page[%d] changed: %08x (was %08x)", i, pg[0],
-                             0x44440000u + (uint32_t)i]);
-                    }
-                }
+            /* Phase 2b: force page-table page allocations with a big sparse mapping + touches. */
+            size_t bigSize = 64u * 1024u * 1024u;
+            uint8_t* big = mmap(NULL, bigSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (big != MAP_FAILED) {
+                for (size_t off = 0; off < bigSize; off += 32u * 1024u * 1024u) big[off] = 0x55;
+                big[bigSize - 1] = 0x55;
+                add([NSString stringWithFormat:@"stale: big mmap=%p size=%zu touched", big, bigSize]);
+                dumpStale(@"after-big-mmap");
             }
-            add([NSString stringWithFormat:@"stale: phase4 user pages changed=%d", hitPages]);
+            /* Phase 2c: more user pages with second mmap. */
+            uint8_t* region2 = mmap(NULL, 1024u * 0x4000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (region2 != MAP_FAILED) {
+                for (int i = 0; i < 1024; ++i) region2[(size_t)i * 0x4000u] = 0x66;
+                add([NSString stringWithFormat:@"stale: region2 mmap=%p 1024 pages touched", region2]);
+                dumpStale(@"after-region2");
+            }
         }
     }
     if (debugSet) {
