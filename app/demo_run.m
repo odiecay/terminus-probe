@@ -1626,6 +1626,95 @@ static void ProbeRunReclaim(uint64_t slide, void (^add)(NSString*)) {
     }
 }
 
+static void ProbeRunPte(uint64_t slide, void (^add)(NSString*)) {
+    (void)slide;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        if (!dev || !q) {
+            add(@"pte: no Metal");
+            return;
+        }
+        NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                         "kernel void touch(device uint *b [[buffer(0)]], constant uint &idx [[buffer(1)]], constant uint &val [[buffer(2)]]) { b[idx] = val; }\n"
+                         "kernel void peek(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); out[0] = *p; }\n"
+                         "kernel void dump16k(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); for (uint i = 0; i < 4096; ++i) out[i] = p[i]; }\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        id<MTLComputePipelineState> touchPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"touch"] error:nil] : nil;
+        id<MTLComputePipelineState> peekPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"peek"] error:nil] : nil;
+        id<MTLComputePipelineState> dumpPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"dump16k"] error:nil] : nil;
+        if (!touchPso || !peekPso || !dumpPso) {
+            add(@"pte: pipeline fail");
+            return;
+        }
+        id<MTLBuffer> keeper = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outBuf = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        uint64_t keeperAddr = (uint64_t)keeper.gpuAddress;
+        add([NSString stringWithFormat:@"pte: keeper gpu=%#llx", (unsigned long long)keeperAddr]);
+        for (int trial = 0; trial < 8; ++trial) {
+            uint64_t victimAddr = 0;
+            BOOL touched = NO;
+            @autoreleasepool {
+                id<MTLBuffer> victim = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+                victimAddr = (uint64_t)victim.gpuAddress;
+                if (victim && victim.contents) {
+                    ((uint32_t*)victim.contents)[0] = 0x12345678u;
+                    uint32_t idx = 0, val = 0x11111111u;
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:touchPso];
+                    [enc setBuffer:victim offset:0 atIndex:0];
+                    [enc setBytes:&idx length:sizeof(idx) atIndex:1];
+                    [enc setBytes:&val length:sizeof(val) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    touched = (((uint32_t*)victim.contents)[0] == 0x11111111u);
+                }
+            }
+            if (!touched) { add([NSString stringWithFormat:@"pte: trial=%d touch-fail", trial]); continue; }
+            long delta = (long)(victimAddr - keeperAddr);
+            /* Force many page-table page allocations: 8 GiB sparse mapping, touch one byte per 32 MiB. */
+            size_t bigSize = 8ULL << 30;
+            uint8_t* big = mmap(NULL, bigSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (big == MAP_FAILED) {
+                add(@"pte: mmap 8G failed");
+                break;
+            }
+            size_t touches = 0;
+            for (size_t off = 0; off < bigSize; off += (32ULL << 20)) { big[off] = 0x55; touches++; }
+            /* Also touch all 16KB pages in first 32MB to fill one L3 table with PTEs. */
+            for (size_t off = 0; off < (32ULL << 20); off += 0x4000ULL) big[off] = 0x66;
+
+            id<MTLCommandBuffer> dcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> denc = [dcb computeCommandEncoder];
+            [denc setComputePipelineState:dumpPso];
+            [denc setBuffer:keeper offset:0 atIndex:0];
+            [denc setBytes:&delta length:sizeof(delta) atIndex:1];
+            [denc setBuffer:outBuf offset:0 atIndex:2];
+            [denc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [denc endEncoding];
+            [dcb commit];
+            [dcb waitUntilCompleted];
+            const uint32_t* w = (const uint32_t*)outBuf.contents;
+            int nz = 0;
+            NSMutableString* first = [NSMutableString string];
+            for (int i = 0; i < 4096; ++i) {
+                if (w[i]) {
+                    if (nz < 10) [first appendFormat:@"[%d]=%08x ", i, w[i]];
+                    nz++;
+                }
+            }
+            add([NSString stringWithFormat:@"pte: trial=%d touches=%zu victim=%#llx status=%ld nz=%d %@", trial, touches,
+                 (unsigned long long)victimAddr, (long)dcb.status, nz, first]);
+            munmap(big, bigSize);
+        }
+        add(@"pte: done");
+    }
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -1645,6 +1734,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doRace = [probeMode isEqualToString:@"race"];
     BOOL doReuse = [probeMode isEqualToString:@"reuse"];
     BOOL doReclaim = [probeMode isEqualToString:@"reclaim"];
+    BOOL doPte = [probeMode isEqualToString:@"pte"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1750,6 +1840,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doReclaim) {
         ProbeRunReclaim(info.kernelSlide, add);
+      }
+      if (doPte) {
+        ProbeRunPte(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
