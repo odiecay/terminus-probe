@@ -1309,6 +1309,86 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
     }
 }
 
+static void ProbeRunRace(uint64_t slide, void (^add)(NSString*)) {
+    (void)slide;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        if (!dev || !q) {
+            add(@"race: no Metal");
+            return;
+        }
+        NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                         "kernel void touch(device uint *b [[buffer(0)]], constant uint &idx [[buffer(1)]], constant uint &val [[buffer(2)]]) { b[idx] = val; }\n"
+                         "kernel void peek(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], device uint *out [[buffer(2)]]) { device uint *p = (device uint *)((device char *)b + delta); out[0] = *p; }\n"
+                         "kernel void poke(device uint *b [[buffer(0)]], constant long &delta [[buffer(1)]], constant uint &val [[buffer(2)]], device uint *out [[buffer(3)]]) { device uint *p = (device uint *)((device char *)b + delta); *p = val; out[0] = *p; }\n";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+        id<MTLComputePipelineState> touchPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"touch"] error:nil] : nil;
+        id<MTLComputePipelineState> peekPso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"peek"] error:nil] : nil;
+        id<MTLComputePipelineState> pokePso = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"poke"] error:nil] : nil;
+        if (!touchPso || !peekPso || !pokePso) {
+            add(@"race: pipeline fail");
+            return;
+        }
+        id<MTLBuffer> keeper = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outBuf = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+        ((uint32_t*)keeper.contents)[0] = 0xAAAAAAAAu;
+        uint64_t keeperAddr = (uint64_t)keeper.gpuAddress;
+        add([NSString stringWithFormat:@"race: keeper gpu=%#llx", (unsigned long long)keeperAddr]);
+
+        /* Use a fresh command queue per trial? Keep one. Vary delay after victim release. */
+        static const int delays[] = {0, 0, 50, 200, 1000, 5000, 20000, 100000};
+        int nd = (int)(sizeof(delays) / sizeof(delays[0]));
+        int staleHits = 0;
+        for (int trial = 0; trial < 32; ++trial) {
+            int delay = delays[trial % nd];
+            uint64_t victimAddr = 0;
+            BOOL touched = NO;
+            @autoreleasepool {
+                id<MTLBuffer> victim = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
+                victimAddr = (uint64_t)victim.gpuAddress;
+                if (victim && victim.contents) {
+                    ((uint32_t*)victim.contents)[0] = 0x12345678u;
+                    uint32_t idx = 0, val = 0x11111111u;
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:touchPso];
+                    [enc setBuffer:victim offset:0 atIndex:0];
+                    [enc setBytes:&idx length:sizeof(idx) atIndex:1];
+                    [enc setBytes:&val length:sizeof(val) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    touched = (((uint32_t*)victim.contents)[0] == 0x11111111u);
+                }
+            }
+            if (!touched) {
+                add([NSString stringWithFormat:@"race: trial=%d touch-fail", trial]);
+                continue;
+            }
+            if (delay > 0) usleep((useconds_t)delay);
+            long delta = (long)(victimAddr - keeperAddr);
+            id<MTLCommandBuffer> rcb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+            [renc setComputePipelineState:peekPso];
+            [renc setBuffer:keeper offset:0 atIndex:0];
+            [renc setBytes:&delta length:sizeof(delta) atIndex:1];
+            [renc setBuffer:outBuf offset:0 atIndex:2];
+            [renc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [renc endEncoding];
+            [rcb commit];
+            [rcb waitUntilCompleted];
+            uint32_t peekVal = ((const uint32_t*)outBuf.contents)[0];
+            if (peekVal == 0x11111111u) staleHits++;
+            add([NSString stringWithFormat:@"race: trial=%d delay=%dus victim=%#llx peek=%#x status=%ld", trial, delay,
+                 (unsigned long long)victimAddr, peekVal, (long)rcb.status]);
+        }
+        add([NSString stringWithFormat:@"race: done staleHits=%d", staleHits]);
+    }
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -1325,6 +1405,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doWatch = [probeMode isEqualToString:@"watch"];
     BOOL doSleepWatch = [probeMode isEqualToString:@"sleepwatch"];
     BOOL doStale = [probeMode isEqualToString:@"stale"];
+    BOOL doRace = [probeMode isEqualToString:@"race"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1421,6 +1502,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doStale) {
         ProbeRunStale(info.kernelSlide, add);
+      }
+      if (doRace) {
+        ProbeRunRace(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
