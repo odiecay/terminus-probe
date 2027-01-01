@@ -547,6 +547,50 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
                     ProbeHelperAppendFile(resultPath, subReport);
                 }
             }
+            char sbinitPath[1200] = {0};
+            snprintf(sbinitPath, sizeof(sbinitPath), "%s/sbx-sandbox-init.txt", docsDir);
+            if (access(sbinitPath, F_OK) == 0) {
+                char prof[128] = {0};
+                ssize_t plen = ProbeHelperReadSmallFile(sbinitPath, prof, sizeof(prof) - 1);
+                unlink(sbinitPath);
+                if (plen > 0) {
+                    while (plen > 0 && (prof[plen - 1] == '\n' || prof[plen - 1] == '\r' || prof[plen - 1] == ' ')) prof[--plen] = '\0';
+                    typedef int (*SandboxInitFn)(const char*, uint64_t, char**);
+                    SandboxInitFn sfn = (SandboxInitFn)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_init");
+                    char* serr = NULL;
+                    int sret = sfn ? sfn(prof, 0, &serr) : -999;
+                    char srep[512] = {0};
+                    snprintf(srep, sizeof(srep), "SANDBOX_INIT profile=%s fn=%d ret=%d err=%s\n", prof, sfn != NULL, sret, serr ? serr : "(null)");
+                    ProbeHelperAppendFile(resultPath, srep);
+                }
+            }
+            char execvePath[1200] = {0};
+            snprintf(execvePath, sizeof(execvePath), "%s/sbx-execve.txt", docsDir);
+            if (access(execvePath, F_OK) == 0) {
+                char ebuf[2048] = {0};
+                ssize_t elen = ProbeHelperReadSmallFile(execvePath, ebuf, sizeof(ebuf) - 1);
+                unlink(execvePath);
+                if (elen > 0) {
+                    char* args[16] = {0};
+                    int eargc = 0;
+                    char* save = NULL;
+                    for (char* tok = strtok_r(ebuf, "\r\n", &save); tok && eargc < 15; tok = strtok_r(NULL, "\r\n", &save)) args[eargc++] = tok;
+                    if (eargc > 0) {
+                        char eout[1200] = {0};
+                        snprintf(eout, sizeof(eout), "%s/sbx-execve-out.txt", docsDir);
+                        int efd = open(eout, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (efd >= 0) { dup2(efd, STDOUT_FILENO); dup2(efd, STDERR_FILENO); close(efd); }
+                        char att[1500] = {0};
+                        snprintf(att, sizeof(att), "EXECVE path=%s argc=%d\n", args[0], eargc);
+                        ProbeHelperAppendFile(resultPath, att);
+                        execve(args[0], args, environ);
+                        int eerr = errno;
+                        char eres[1600] = {0};
+                        snprintf(eres, sizeof(eres), "EXECVE_FAIL path=%s errno=%d\n", args[0], eerr);
+                        ProbeHelperAppendFile(resultPath, eres);
+                    }
+                }
+            }
             usleep(100000);
         }
     }
