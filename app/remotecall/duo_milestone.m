@@ -618,11 +618,11 @@ static BOOL RCDuoTaskHasThread(uint64_t task, uint64_t thread) {
     if (!o || !thread) return YES;
     uint64_t head = task + RCTaskThreadsOffset;
     uint64_t current = 0;
-    if (!RCReadPointer(head, &current)) return YES;
+    if (!RCReadPointer(head, &current, NULL, @"thread list head")) return YES;
     for (unsigned index = 0; index < 2048 && current && current != head; ++index) {
         if (current == thread) return YES;
         uint64_t next = 0;
-        if (!RCReadPointer(current + o->thread_task_threads, &next) || next == current) break;
+        if (!RCReadPointer(current + o->thread_task_threads, &next, NULL, @"thread list next") || next == current) break;
         current = next;
     }
     return NO;
