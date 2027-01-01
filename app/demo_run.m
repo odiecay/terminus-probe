@@ -6,6 +6,7 @@
 
 #import <mach-o/loader.h>
 #import <Metal/Metal.h>
+#import <os/log.h>
 #import <sys/sysctl.h>
 #import <errno.h>
 #import <string.h>
@@ -89,17 +90,48 @@ static void ProbeMetalWorkload(NSString* tag, id<MTLDevice> device, void (^add)(
     }
 }
 
-void ProbeRun(void (^completion)(BOOL, NSString*)) {
+static NSString* ProbeReportPath(void) {
+    NSURL* documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    return documents ? [documents URLByAppendingPathComponent:@"probe-report.txt"].path : nil;
+}
+
+static void ProbeReportReset(void) {
+    NSString* path = ProbeReportPath();
+    if (path) [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void ProbeReportAppend(NSString* line) {
+    NSString* path = ProbeReportPath();
+    if (!path) return;
+    NSFileHandle* handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) return;
+    @try {
+        [handle seekToEndOfFile];
+        [handle writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle synchronizeFile];
+    } @catch (NSException* exception) {
+        (void)exception;
+    }
+    [handle closeFile];
+}
+
+void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
+    NSString* probeMode = [mode copy] ?: @"full";
+    BOOL doAGX = ![probeMode isEqualToString:@"sptm"];
+    BOOL doSPTM = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"sptm"];
+    BOOL doMetal = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"metal"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
       void (^add)(NSString*) = ^(NSString* line) {
-        NSLog(@"[Probe] %@", line);
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[Probe] %{public}@", line);
+        ProbeReportAppend(line);
         @synchronized (lines) {
           [lines addObject:line];
         }
       };
-      add(@"=== Terminus Probe start ===");
+      add([NSString stringWithFormat:@"=== Terminus Probe start (mode=%@) ===", probeMode]);
       char machine[64] = {0};
       size_t machineSize = sizeof(machine);
       sysctlbyname("hw.machine", machine, &machineSize, NULL, 0);
@@ -122,13 +154,18 @@ void ProbeRun(void (^completion)(BOOL, NSString*)) {
       }
       KRWInfo info = krw_info();
       add([NSString stringWithFormat:@"slide=%#llx base=%#llx", info.kernelSlide, info.kernelBase]);
-      add(ProbeRead(@"agx-uat-flag(0xdb98c0)", kProbeAGXFlag, info.kernelSlide, 8));
-      add(ProbeRead(@"agx-registerContextID", kProbeAGXRegisterContextID, info.kernelSlide, 16));
-      add(ProbeRead(@"sptm-H-ptr(no-slide)", kProbeSPTMHPointer, 0, 8));
-      add(ProbeRead(@"sptm-remove_ctx_id(no-slide)", kProbeSPTMRemoveCtxID, 0, 16));
-      add([@"counters@krw-ready " stringByAppendingString:ProbeCountersSummary()]);
+      if (doAGX) {
+        add(ProbeRead(@"agx-uat-flag(0xdb98c0)", kProbeAGXFlag, info.kernelSlide, 8));
+        add(ProbeRead(@"agx-registerContextID", kProbeAGXRegisterContextID, info.kernelSlide, 16));
+        add([@"counters@after-agx-reads " stringByAppendingString:ProbeCountersSummary()]);
+      }
+      if (doSPTM) {
+        add(ProbeRead(@"sptm-H-ptr(no-slide)", kProbeSPTMHPointer, 0, 8));
+        add(ProbeRead(@"sptm-remove_ctx_id(no-slide)", kProbeSPTMRemoveCtxID, 0, 16));
+        add([@"counters@after-sptm-reads " stringByAppendingString:ProbeCountersSummary()]);
+      }
 
-      @autoreleasepool {
+      if (doMetal) @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
             add(@"metal: no default device");
@@ -161,12 +198,11 @@ void ProbeRun(void (^completion)(BOOL, NSString*)) {
       add(@"=== Terminus Probe done ===");
 
       NSString* report = [lines componentsJoinedByString:@"\n"];
-      NSURL* documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-      if (documents) {
-        NSURL* output = [documents URLByAppendingPathComponent:@"probe-report.txt"];
+      NSString* path = ProbeReportPath();
+      if (path) {
         NSError* writeError = nil;
-        if (![report writeToURL:output atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
-          NSLog(@"[Probe] report write failed: %@", writeError);
+        if (![report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeError]) {
+          os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "[Probe] report write failed: %{public}@", writeError);
         }
       }
       finish(deinitStatus == KRWStatusOK, report);

@@ -19,7 +19,7 @@ struct ContentView: View {
                 Text(status).font(.system(size: 13, design: .monospaced))
                 runButton("KRW POC") { run(remoteCall: false) }
                 runButton("REMOTECALL") { run(remoteCall: true) }
-                runButton("PROBE") { runProbe() }
+                runButton("PROBE") { runProbe(mode: "metal") }
                 ScrollView {
                     Text(report)
                         .font(.system(size: 10, design: .monospaced))
@@ -35,7 +35,10 @@ struct ContentView: View {
         .onAppear {
             if automatic("--krw-only") { run(remoteCall: false) }
             else if automatic("--auto-run") { run(remoteCall: true) }
-            else if automatic("--probe") { runProbe() }
+            else if automatic("--probe-sptm") { runProbe(mode: "sptm") }
+            else if automatic("--probe-metal") { runProbe(mode: "metal") }
+            else if automatic("--probe-reads") { runProbe(mode: "reads") }
+            else if automatic("--probe") { runProbe(mode: "full") }
         }
     }
     private func automatic(_ argument: String) -> Bool { CommandLine.arguments.contains(argument) }
@@ -48,16 +51,16 @@ struct ContentView: View {
             .disabled(running)
             .opacity(running ? 0.55 : 1)
     }
-    private func runProbe() {
+    private func runProbe(mode: String) {
         guard !running else { return }
         running = true
-        status = "RUNNING PROBE"
-        report = "starting probe..."
+        status = "RUNNING PROBE (\(mode))"
+        report = "starting probe (\(mode))..."
         UIApplication.shared.isIdleTimerDisabled = true
-        ProbeRun { success, text in
+        ProbeRun(mode) { success, text in
             DispatchQueue.main.async {
                 running = false
-                status = success ? "PROBE COMPLETE" : "PROBE FAILED"
+                status = success ? "PROBE COMPLETE (\(mode))" : "PROBE FAILED (\(mode))"
                 report = text
                 UIApplication.shared.isIdleTimerDisabled = false
             }
