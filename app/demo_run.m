@@ -2474,7 +2474,7 @@ static void ProbeSbxProcessCommands(NSString* docs, void (^add)(NSString*)) {
         }
         unlink(writeIn.fileSystemRepresentation);
         [[out copy] writeToFile:[docs stringByAppendingPathComponent:@"sbx-write-result.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        add([@"sbx: processed write commands: " stringByAppendingString:out]);
+        add([NSString stringWithFormat:@"sbx: processed write commands: %@", out]);
     }
     NSString* readIn = [docs stringByAppendingPathComponent:@"sbx-read.txt"];
     if (access(readIn.fileSystemRepresentation, F_OK) == 0) {
@@ -2503,7 +2503,7 @@ static void ProbeSbxProcessCommands(NSString* docs, void (^add)(NSString*)) {
         }
         unlink(readIn.fileSystemRepresentation);
         [[out copy] writeToFile:[docs stringByAppendingPathComponent:@"sbx-read-result.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        add([@"sbx: processed read commands"]);
+        add(@"sbx: processed read commands");
     }
 }
 
