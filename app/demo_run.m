@@ -387,6 +387,16 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
                 int copyRc = ProbeCopyLargeFile(srcPath, dstPath, 0755);
                 ProbeHelperAppend(report, sizeof(report), &reportLen, "toolcopy %s rc=%d dest=%s\n", copyTools[ti], copyRc, dstPath);
             }
+            char prePath[1300] = {0};
+            snprintf(prePath, sizeof(prePath), "%s/dash-pre", selfPath);
+            struct stat preStat;
+            if (stat(prePath, &preStat) == 0) {
+                int chmodRc = chmod(prePath, 0755);
+                ProbeHelperAppend(report, sizeof(report), &reportLen, "toolpre dash-pre mode=%o size=%lld chmod_rc=%d errno=%d\n",
+                                  preStat.st_mode & 07777, (long long)preStat.st_size, chmodRc, errno);
+            } else {
+                ProbeHelperAppend(report, sizeof(report), &reportLen, "toolpre dash-pre stat_errno=%d\n", errno);
+            }
         }
     }
 
