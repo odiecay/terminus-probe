@@ -850,36 +850,60 @@ static void ProbeRunSlots(uint64_t slide, void (^add)(NSString*)) {
         long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
         add([NSString stringWithFormat:@"slots: initial submit status=%ld", s]);
     }
-    for (int scan = 0; scan < 12; ++scan) {
-        if (scan > 0 && queues.count && pool.count && pso) {
-            long s = ProbeMetalSubmitOnce(queues[scan % queues.count], pool[scan % pool.count], pso);
-            if (scan == 1 || scan == 6) add([NSString stringWithFormat:@"slots: scan=%d submit status=%ld", scan, s]);
+    {
+        uint8_t base[0x618];
+        memset(base, 0, sizeof(base));
+        if (krw_kreadbuf(handoffVA + 0x20, base, sizeof(base)) == KRWStatusOK) {
+            uint32_t stt = 0;
+            uint64_t stt_start = 0, stt_size = 0;
+            memcpy(&stt, base + 64 * 24, 4);
+            memcpy(&stt_start, base + 64 * 24 + 8, 8);
+            memcpy(&stt_size, base + 64 * 24 + 16, 8);
+            add([NSString stringWithFormat:@"slots: baseline slot64 state=%u start=%#llx size=%#llx", stt,
+                 (unsigned long long)stt_start, (unsigned long long)stt_size]);
+        }
+    }
+    /* Churn buffer alloc/release (map/unmap -> prepareFWUnmap -> SPTM EP7 -> firmware flush slot)
+       and scan the 65 handoff flush slots between rounds looking for transient state != 0. */
+    int transient = 0;
+    for (int round = 0; round < 60; ++round) {
+        if (queues.count) {
+            @autoreleasepool {
+                id<MTLDevice> dev = [(id<MTLCommandQueue>)queues[0] device];
+                for (int i = 0; i < 4; ++i) {
+                    id<MTLBuffer> b = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModePrivate];
+                    (void)b;
+                }
+            }
         }
         uint8_t slots[0x618];
         memset(slots, 0, sizeof(slots));
         if (krw_kreadbuf(handoffVA + 0x20, slots, sizeof(slots)) != KRWStatusOK) {
-            add([NSString stringWithFormat:@"slots: scan=%d read failed err=%@", scan, krw_last_error()]);
+            add([NSString stringWithFormat:@"slots: round=%d read failed err=%@", round, krw_last_error()]);
             break;
         }
-        int nz = 0;
         for (int i = 0; i < 65; ++i) {
             uint32_t state = 0;
             uint64_t start = 0, size = 0;
             memcpy(&state, slots + i * 24, 4);
             memcpy(&start, slots + i * 24 + 8, 8);
             memcpy(&size, slots + i * 24 + 16, 8);
-            if (state || start || size) {
-                nz++;
-                if (nz <= 6) {
-                    add([NSString stringWithFormat:@"slots: scan=%d slot=%d state=%u start=%#llx size=%#llx", scan, i, state,
+            if (state != 0) {
+                transient++;
+                if (transient <= 20) {
+                    add([NSString stringWithFormat:@"slots: round=%d slot=%d state=%u start=%#llx size=%#llx", round, i, state,
+                         (unsigned long long)start, (unsigned long long)size]);
+                }
+            } else if (i != 64 && (start || size)) {
+                transient++;
+                if (transient <= 20) {
+                    add([NSString stringWithFormat:@"slots: round=%d slot=%d state=0 start=%#llx size=%#llx (nonzero non-64)", round, i,
                          (unsigned long long)start, (unsigned long long)size]);
                 }
             }
         }
-        if (nz == 0) add([NSString stringWithFormat:@"slots: scan=%d all-zero", scan]);
-        else add([NSString stringWithFormat:@"slots: scan=%d nonzero=%d", scan, nz]);
-        usleep(100 * 1000);
     }
+    add([NSString stringWithFormat:@"slots: churn rounds=60 transient-slot-hits=%d", transient]);
     ProbeChurnStop(&st);
 }
 
