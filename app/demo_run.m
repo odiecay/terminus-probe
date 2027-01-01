@@ -67,6 +67,30 @@ static int ProbeCopySmallFile(const char* source, const char* destination) {
     return (w == n) ? 0 : -(writeErrno ? writeErrno : EIO);
 }
 
+static void ProbeExecTest(const char* label, const char* exe, char* const argv[], const char* outPath, char* report, size_t reportCapacity, size_t* reportLen) {
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    pid_t child = -1;
+    errno = 0;
+    int spawnRet = posix_spawn(&child, exe, &actions, NULL, argv, environ);
+    int spawnErrno = errno;
+    posix_spawn_file_actions_destroy(&actions);
+    int waitStatus = -1;
+    if (spawnRet == 0) waitpid(child, &waitStatus, 0);
+    char first[256] = {0};
+    int fd = open(outPath, O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, first, sizeof(first) - 1);
+        close(fd);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; ++i) if (first[i] == '\n' || first[i] == '\r') first[i] = ' ';
+        }
+    }
+    ProbeHelperAppend(report, reportCapacity, reportLen, "exec %s: ret=%d errno=%d pid=%d wait=%d out=%s\n", label, spawnRet, spawnErrno, (int)child, waitStatus, first);
+}
+
 typedef struct __attribute__((packed)) {
     uint8_t type;
     uint8_t reserved[3];
@@ -334,32 +358,16 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     r = ProbeHelperWriteProbe("/private/var/mobile/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/.rc_probe");
     r = ProbeHelperWriteProbe("/private/var/mobile/Library/.rc_probe", status); ProbeHelperAppend(report, sizeof(report), &reportLen, "write /private/var/mobile/Library/.rc_probe rc=%d\n", r); if (r == 0) unlink("/private/var/mobile/Library/.rc_probe");
 
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/private/var/jb/.rc_id.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    char execOut[1200] = {0};
+    snprintf(execOut, sizeof(execOut), "%s/exec_id.txt", docsDir);
     char* const idArgv[] = { "/usr/bin/id", NULL };
-    pid_t idChild = -1;
-    errno = 0;
-    int spawnRet = posix_spawn(&idChild, "/usr/bin/id", &actions, NULL, idArgv, environ);
-    int spawnErrno = errno;
-    posix_spawn_file_actions_destroy(&actions);
-    int idWait = -1;
-    if (spawnRet == 0) waitpid(idChild, &idWait, 0);
-    ProbeHelperAppend(report, sizeof(report), &reportLen, "spawn /usr/bin/id ret=%d errno=%d pid=%d wait=%d\n", spawnRet, spawnErrno, (int)idChild, idWait);
-    errno = 0;
-    int idfd = open("/private/var/jb/.rc_id.txt", O_RDONLY);
-    if (idfd >= 0) {
-        char idbuf[256] = {0};
-        ssize_t n = read(idfd, idbuf, sizeof(idbuf) - 1);
-        close(idfd);
-        if (n > 0) {
-            for (ssize_t k = 0; k < n; ++k) if (idbuf[k] == '\n') idbuf[k] = ' ';
-            ProbeHelperAppend(report, sizeof(report), &reportLen, "id_out=%s\n", idbuf);
-        }
-    } else {
-        ProbeHelperAppend(report, sizeof(report), &reportLen, "id_out open_errno=%d\n", errno);
-    }
+    ProbeExecTest("id", "/usr/bin/id", idArgv, execOut, report, sizeof(report), &reportLen);
+    snprintf(execOut, sizeof(execOut), "%s/exec_dpkg.txt", docsDir);
+    char* const dpkgArgv[] = { "/var/jb/usr/bin/dpkg", "--version", NULL };
+    ProbeExecTest("dpkg", "/var/jb/usr/bin/dpkg", dpkgArgv, execOut, report, sizeof(report), &reportLen);
+    snprintf(execOut, sizeof(execOut), "%s/exec_aptget.txt", docsDir);
+    char* const aptArgv[] = { "/var/jb/usr/bin/apt-get", "--version", NULL };
+    ProbeExecTest("apt-get", "/var/jb/usr/bin/apt-get", aptArgv, execOut, report, sizeof(report), &reportLen);
 
     ProbeHelperAppend(report, sizeof(report), &reportLen, "ROOT_HELPER_DONE uid=%d\n", getuid());
     os_log(OS_LOG_DEFAULT, "ROOT_HELPER_REPORT %{public}s", report);

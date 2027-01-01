@@ -845,7 +845,14 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     const char* arg2 = helperOutput.fileSystemRepresentation;
     const char* env0 = "HOME=/private/var/root";
     const char* env1 = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
-    const char* sbProfile = "quicklookd";
+    NSString* spawnProfileOverride = nil;
+    NSString* spawnProfileFile = [[helperOutput stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spawn-profile.txt"];
+    NSString* spawnProfileText = [NSString stringWithContentsOfFile:spawnProfileFile encoding:NSUTF8StringEncoding error:nil];
+    if (spawnProfileText.length) {
+        NSString* trimmed = [spawnProfileText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length) spawnProfileOverride = trimmed;
+    }
+    const char* sbProfile = spawnProfileOverride.length ? spawnProfileOverride.UTF8String : "quicklookd";
     const char* sbContainer = "/";
     const char* sbPolicy = "Sandbox";
     uint64_t issueFileFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
@@ -1013,7 +1020,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     arguments[5] = remoteBuffer + envpOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &spawnResult, error, @"spawn-posix_spawn"))
         return NO;
-    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s attr_init=%llu persona=%llu uid=%llu gid=%llu sb_profile_ret=%llu sb_container_ret=%llu sb_macret=%llu sb_size=%zu status=%@ ret=%llu", executable, arg1, attrInitResult, personaResult, personaUidResult, personaGidResult, sbProfileResult, sbContainerResult, sbMacResult, sbAttrsSize, helperOutput, spawnResult);
+    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s profile=%s attr_init=%llu persona=%llu uid=%llu gid=%llu sb_profile_ret=%llu sb_container_ret=%llu sb_macret=%llu sb_size=%zu status=%@ ret=%llu", executable, arg1, sbProfile, attrInitResult, personaResult, personaUidResult, personaGidResult, sbProfileResult, sbContainerResult, sbMacResult, sbAttrsSize, helperOutput, spawnResult);
     if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
     return YES;
 }
