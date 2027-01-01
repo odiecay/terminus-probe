@@ -2448,10 +2448,38 @@ static uint64_t ProbeSbxWalk(const char* tag, pid_t pid, uint32_t vaBits, void (
     uint64_t sandbox = krw_access_pointer(raw, vaBits);
     add([NSString stringWithFormat:@"sbx %s: label+0x10 raw=0x%llx sandbox=0x%llx", tag, (unsigned long long)raw, (unsigned long long)sandbox]);
     ProbeSbxDump("sandbox", sandbox, 0x100, add);
+    uint64_t policyStateRaw = 0;
+    if (ProbeReadU64(sandbox + 0x18, &policyStateRaw)) {
+        uint64_t policyState = krw_access_pointer(policyStateRaw, vaBits);
+        add([NSString stringWithFormat:@"sbx %s: sandbox+0x18 raw=0x%llx decoded=0x%llx", tag, (unsigned long long)policyStateRaw, (unsigned long long)policyState]);
+        if (krw_is_kernel_address(policyState)) ProbeSbxDump("pstate", policyState, 0x40, add);
+    }
+    uint64_t p0Raw = 0;
+    if (ProbeReadU64(sandbox + 0x0, &p0Raw)) {
+        uint64_t p0 = krw_access_pointer(p0Raw, vaBits);
+        add([NSString stringWithFormat:@"sbx %s: sandbox+0x00 raw=0x%llx decoded=0x%llx", tag, (unsigned long long)p0Raw, (unsigned long long)p0]);
+        if (krw_is_kernel_address(p0)) ProbeSbxDump("p0", p0, 0x60, add);
+    }
     return sandbox;
 }
 
-static void ProbeSbxProcessCommands(NSString* docs, void (^add)(NSString*)) {
+static void ProbeSbxProcessCommands(NSString* docs, uint32_t vaBits, void (^add)(NSString*)) {
+    NSString* walkIn = [docs stringByAppendingPathComponent:@"sbx-walk.txt"];
+    if (access(walkIn.fileSystemRepresentation, F_OK) == 0) {
+        NSString* text = [NSString stringWithContentsOfFile:walkIn encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        unlink(walkIn.fileSystemRepresentation);
+        for (NSString* rawLine in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            NSString* line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (!line.length || [line hasPrefix:@"#"]) continue;
+            NSArray<NSString*>* toks = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (!toks.count) continue;
+            NSString* tag = toks.count > 1 ? toks[1] : [NSString stringWithFormat:@"pid%@", toks[0]];
+            int pid = atoi(toks[0].UTF8String);
+            if (pid > 0) ProbeSbxWalk(tag.UTF8String, (pid_t)pid, vaBits, add);
+        }
+        [@"done\n" writeToFile:[docs stringByAppendingPathComponent:@"sbx-walk-result.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        add(@"sbx: processed walk commands");
+    }
     NSString* writeIn = [docs stringByAppendingPathComponent:@"sbx-write.txt"];
     if (access(writeIn.fileSystemRepresentation, F_OK) == 0) {
         NSString* text = [NSString stringWithContentsOfFile:writeIn encoding:NSUTF8StringEncoding error:nil] ?: @"";
@@ -2613,13 +2641,13 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
         NSString* readyPath = [docs stringByAppendingPathComponent:@"sbx-interactive-status.txt"];
         [@"READY\n" writeToFile:readyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         add(@"sbx: interactive READY");
-        for (int iter = 0; iter < 900; ++iter) {
+        for (int iter = 0; iter < 18000; ++iter) {
             NSString* exitPath = [docs stringByAppendingPathComponent:@"sbx-exit.txt"];
             if (access(exitPath.fileSystemRepresentation, F_OK) == 0) {
                 add(@"sbx: exit requested");
                 break;
             }
-            ProbeSbxProcessCommands(docs, add);
+            ProbeSbxProcessCommands(docs, vaBits, add);
             usleep(200000);
         }
         NSString* stopPath = [docs stringByAppendingPathComponent:@"sbx-stop.txt"];
