@@ -13,6 +13,7 @@
 #import <errno.h>
 #import <pthread.h>
 #import <string.h>
+#import <time.h>
 #import <unistd.h>
 
 static void DemoLog(NSString* line) {
@@ -965,6 +966,100 @@ static void ProbeRunWriteH(uint64_t slide, void (^add)(NSString*)) {
          s3, (unsigned long long)r638b]);
 }
 
+static uint64_t ProbeMonotonicMs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void ProbeRunWatch(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t handoffVA = 0;
+    if (!ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA) || !handoffVA) {
+        add(@"watch: handoff pointer unavailable");
+        return;
+    }
+    add([NSString stringWithFormat:@"watch: handoff @%#llx", (unsigned long long)handoffVA]);
+    ProbeChurnState st;
+    if (!ProbeChurnStart(&st, add)) {
+        add(@"watch: churn start failed");
+        return;
+    }
+    NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st.queuesPtr;
+    NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st.poolPtr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st.psoPtr;
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"watch: initial submit status=%ld", s]);
+    }
+    __atomic_store_n(&st.stop, 0, __ATOMIC_RELAXED);
+    enum { NW = 4 };
+    pthread_t th[NW];
+    ProbeWorkerArg args[NW];
+    static const int roles[NW] = {2, 2, 1, 0};
+    int created = 0;
+    for (int w = 0; w < NW; ++w) {
+        args[w].st = &st;
+        args[w].conn = st.nConns ? st.conns[w % st.nConns] : 0;
+        args[w].role = roles[w];
+        args[w].seed = (uint32_t)w + 1;
+        if (pthread_create(&th[w], NULL, ProbeChurnWorker, &args[w]) == 0) created++;
+    }
+    add([NSString stringWithFormat:@"watch: workers=%d; sampling H+0x10..0x1f for 8s", created]);
+    uint64_t t0 = ProbeMonotonicMs();
+    uint64_t end = t0 + 8000;
+    unsigned lastActive = 0xffffffffu;
+    unsigned lastPowered = 0xffffffffu, lastGate = 0xffffffffu;
+    unsigned maxActiveSeen = 0;
+    uint64_t samples = 0, nonIdle = 0, changes = 0, poweredOn = 0;
+    while (ProbeMonotonicMs() < end) {
+        uint8_t head[0x10];
+        if (krw_kreadbuf(handoffVA + 0x10, head, sizeof(head)) == KRWStatusOK) {
+            uint32_t active = 0;
+            uint32_t dekker = 0;
+            memcpy(&active, head + 8, 4);
+            memcpy(&dekker, head, 4);
+            samples++;
+            if (active != 0xffffffffu) {
+                nonIdle++;
+                if (active > maxActiveSeen) maxActiveSeen = active;
+                if (active != lastActive) {
+                    changes++;
+                    if (changes <= 24) {
+                        add([NSString stringWithFormat:@"watch: t=%llums active=%#x dekker=%#x (sample %llu)", (unsigned long long)(ProbeMonotonicMs() - t0),
+                             active, dekker, (unsigned long long)samples]);
+                    }
+                }
+            } else if (lastActive != 0xffffffffu) {
+                changes++;
+                if (changes <= 24) {
+                    add([NSString stringWithFormat:@"watch: t=%llums active back to ffffffff (sample %llu)",
+                         (unsigned long long)(ProbeMonotonicMs() - t0), (unsigned long long)samples]);
+                }
+            }
+            lastActive = active;
+            if ((samples & 0x3f) == 0) {
+                uint8_t flags[0x20] = {0};
+                if (krw_kreadbuf(handoffVA + 0x638, flags, sizeof(flags)) == KRWStatusOK) {
+                    unsigned powered = flags[0], gate = flags[0x10];
+                    if (powered) poweredOn++;
+                    if (powered != lastPowered || gate != lastGate) {
+                        add([NSString stringWithFormat:@"watch: t=%llums powered=%u gate=%u", (unsigned long long)(ProbeMonotonicMs() - t0), powered, gate]);
+                        lastPowered = powered;
+                        lastGate = gate;
+                    }
+                }
+            }
+        }
+    }
+    __atomic_store_n(&st.stop, 1, __ATOMIC_RELAXED);
+    for (int w = 0; w < created; ++w) pthread_join(th[w], NULL);
+    add([NSString stringWithFormat:@"watch: done samples=%llu nonIdle=%llu changes=%llu maxActive=%#x poweredSamples=%llu gpu=%llu qC=%llu rC=%llu",
+         (unsigned long long)samples, (unsigned long long)nonIdle, (unsigned long long)changes, maxActiveSeen,
+         (unsigned long long)poweredOn, (unsigned long long)st.gpuCommits, (unsigned long long)st.qCreate,
+         (unsigned long long)st.rCreate]);
+    ProbeChurnStop(&st);
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -978,6 +1073,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doIdle = [probeMode isEqualToString:@"idle"];
     BOOL doWriteH = [probeMode isEqualToString:@"writeh"];
     BOOL doSlots = [probeMode isEqualToString:@"slots"];
+    BOOL doWatch = [probeMode isEqualToString:@"watch"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1065,6 +1161,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doSlots) {
         ProbeRunSlots(info.kernelSlide, add);
+      }
+      if (doWatch) {
+        ProbeRunWatch(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);

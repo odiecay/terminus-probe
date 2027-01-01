@@ -33,6 +33,7 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             if automatic("--krw-only") { run(remoteCall: false) }
             else if automatic("--auto-run") { run(remoteCall: true) }
             else if automatic("--probe-sptm") { runProbe(mode: "sptm") }
@@ -44,6 +45,7 @@ struct ContentView: View {
             else if automatic("--probe-idle") { runProbe(mode: "idle") }
             else if automatic("--probe-writeh") { runProbe(mode: "writeh") }
             else if automatic("--probe-slots") { runProbe(mode: "slots") }
+            else if automatic("--probe-watch") { runProbe(mode: "watch") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }
