@@ -888,7 +888,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
         "com.apple.app-sandbox.read-write", "com.apple.app-sandbox.read-write", "com.apple.sandbox.executable"
     };
     const char* tokenPaths[RCTokenCount] = {
-        "/", "/private/var/jb", "/private/var/root", "/tmp", "/private/var/mobile", "/private/var/jb"
+        "/", "/private/var/jb", "/private/var/root", "/tmp", "/private/var/mobile", "/private/var/jb/usr/bin/dash"
     };
     char spawnTable[0x4000] = {0};
     size_t spawnLength = 0;

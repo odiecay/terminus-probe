@@ -45,4 +45,9 @@ FOUNDATION_EXPORT int krw_kwrite64(uint64_t kaddr, uint64_t value);
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString* krw_last_error(void);
 
+/// Resolves the live `struct proc` address for `pid` through XNU's PID hash
+/// table. Returns KRWStatusOK and stores a canonical (untagged) kernel pointer
+/// in `procOut`. Read-only; safe to call while the socket carrier is active.
+FOUNDATION_EXPORT int krw_find_proc(uint32_t pid, uint64_t* procOut);
+
 NS_ASSUME_NONNULL_END

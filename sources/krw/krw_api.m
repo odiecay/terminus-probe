@@ -140,6 +140,54 @@ NSString* krw_last_error(void) {
     }
 }
 
+int krw_find_proc(uint32_t pid, uint64_t* procOut) {
+    @synchronized(KRWContext.class) {
+        if (!procOut) return set_error(KRWStatusInvalidArgument, @"missing proc output");
+        if (!g_ctx.primitiveActive) return set_error(KRWStatusNotReady, @"KRW is not initialized");
+        KRWKernelLayout layout;
+        int layoutStatus = krw_resolved_layout(&layout);
+        if (layoutStatus != KRWStatusOK) return layoutStatus;
+        if (!layout.socketPIDHashDescriptor) return set_error(KRWStatusNotReady, @"PID hash descriptor is unavailable");
+        KRWInfo info = krw_info();
+        if (!info.kernelBase) return set_error(KRWStatusNotReady, @"KRW layout is unavailable");
+        uint32_t vaBits = ((info.kernelBase >> 40) == UINT64_C(0xffffff)) ? 39 : 42;
+
+        uint64_t descriptor = 0;
+        int readStatus = krw_kreadbuf(layout.socketPIDHashDescriptor + info.kernelSlide, &descriptor, sizeof(descriptor));
+        if (readStatus != KRWStatusOK) return readStatus;
+        unsigned shift = (unsigned)((descriptor >> 48) & 0xff);
+        if (shift < 32 || shift > 63) return set_error(KRWStatusPrimitiveFailed, @"PID hash descriptor has an invalid shift");
+        uint64_t mask = UINT64_MAX >> shift;
+        uint64_t hashTable = krw_access_pointer(descriptor, vaBits);
+        if (!krw_is_kernel_address(hashTable) || (hashTable & 7) || mask < 7 || (mask & (mask + 1)) != 0) {
+            return set_error(KRWStatusPrimitiveFailed, @"PID hash table is invalid");
+        }
+        uint64_t index = krw_pid_hash(pid) & mask;
+        uint64_t bucketAddress = 0;
+        if (__builtin_add_overflow(hashTable, index * sizeof(uint64_t), &bucketAddress)) return set_error(KRWStatusPrimitiveFailed, @"PID hash bucket overflow");
+        uint64_t rawLink = 0;
+        readStatus = krw_kreadbuf(bucketAddress, &rawLink, sizeof(rawLink));
+        if (readStatus != KRWStatusOK) return readStatus;
+        for (unsigned depth = 0; depth < 64 && rawLink; ++depth) {
+            uint64_t link = krw_access_pointer(rawLink, vaBits);
+            if (!krw_is_kernel_address(link) || (link & 7) || link < 0xa0) break;
+            uint64_t pidWord = 0;
+            readStatus = krw_kreadbuf(link - 0x40, &pidWord, sizeof(uint32_t));
+            if (readStatus != KRWStatusOK) return readStatus;
+            if ((uint32_t)pidWord == pid) {
+                *procOut = link - 0xa0;
+                g_last_error = @"";
+                return KRWStatusOK;
+            }
+            uint64_t nextRaw = 0;
+            readStatus = krw_kreadbuf(link, &nextRaw, sizeof(nextRaw));
+            if (readStatus != KRWStatusOK) return readStatus;
+            rawLink = nextRaw;
+        }
+        return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"pid %u is absent from the process hash table", pid]);
+    }
+}
+
 #pragma mark - Demo operations
 
 int krw_resolved_layout(KRWKernelLayout* layout) {
