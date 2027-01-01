@@ -7,6 +7,7 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <Metal/Metal.h>
+#import <UIKit/UIKit.h>
 #import <os/log.h>
 #import <sys/sysctl.h>
 #import <dlfcn.h>
@@ -1060,6 +1061,74 @@ static void ProbeRunWatch(uint64_t slide, void (^add)(NSString*)) {
     ProbeChurnStop(&st);
 }
 
+static void ProbeRunSleepWatch(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t handoffVA = 0;
+    if (!ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA) || !handoffVA) {
+        add(@"sleepwatch: handoff pointer unavailable");
+        return;
+    }
+    add([NSString stringWithFormat:@"sleepwatch: handoff @%#llx", (unsigned long long)handoffVA]);
+    ProbeChurnState st;
+    if (!ProbeChurnStart(&st, add)) {
+        add(@"sleepwatch: churn start failed");
+        return;
+    }
+    NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st.queuesPtr;
+    NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st.poolPtr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st.psoPtr;
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"sleepwatch: initial submit status=%ld", s]);
+    }
+    usleep(300 * 1000);
+    ProbeChurnStop(&st);
+    add(@"sleepwatch: GPU clients released");
+    __block UIBackgroundTaskIdentifier bg = UIBackgroundTaskInvalid;
+    bg = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"probe-sleepwatch" expirationHandler:^{
+        add(@"sleepwatch: background task expiration fired");
+    }];
+    add([NSString stringWithFormat:@"sleepwatch: bg task=%lu; sampling 55s - lock/sleep the screen now", (unsigned long)bg]);
+    uint64_t t0 = ProbeMonotonicMs();
+    uint64_t end = t0 + 55000;
+    uint64_t nextBeat = t0 + 3000;
+    unsigned lastP = 0xff, lastG = 0xff, lastA = 0xff, lastD = 0xff;
+    uint64_t samples = 0, sawP = 0, sawA = 0;
+    while (ProbeMonotonicMs() < end) {
+        uint8_t head[0x10] = {0}, fl[0x20] = {0};
+        if (krw_kreadbuf(handoffVA + 0x10, head, sizeof(head)) == KRWStatusOK &&
+            krw_kreadbuf(handoffVA + 0x638, fl, sizeof(fl)) == KRWStatusOK) {
+            uint32_t active = 0, dekker = 0;
+            memcpy(&active, head + 8, 4);
+            memcpy(&dekker, head, 4);
+            unsigned powered = fl[0], gate = fl[0x10];
+            samples++;
+            if (powered) sawP++;
+            if (active != 0xffffffffu) sawA++;
+            if (powered != lastP || gate != lastG || active != lastA || dekker != lastD) {
+                add([NSString stringWithFormat:@"sleepwatch: t=%llums powered=%u gate=%u active=%#x dekker=%#x",
+                     (unsigned long long)(ProbeMonotonicMs() - t0), powered, gate, active, dekker]);
+                lastP = powered;
+                lastG = gate;
+                lastA = active;
+                lastD = dekker;
+            }
+        }
+        uint64_t now = ProbeMonotonicMs();
+        if (now >= nextBeat) {
+            add([NSString stringWithFormat:@"sleepwatch: beat t=%llums samples=%llu powered=%u gate=%u active=%#x",
+                 (unsigned long long)(now - t0), (unsigned long long)samples, lastP == 0xff ? 0u : lastP,
+                 lastG == 0xff ? 0u : lastG, lastA == 0xff ? 0xffffffffu : lastA]);
+            nextBeat = now + 5000;
+        }
+        usleep(4000);
+    }
+    if (bg != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:bg];
+    }
+    add([NSString stringWithFormat:@"sleepwatch: done samples=%llu sawPowered=%llu sawActive=%llu", (unsigned long long)samples,
+         (unsigned long long)sawP, (unsigned long long)sawA]);
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
@@ -1074,6 +1143,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doWriteH = [probeMode isEqualToString:@"writeh"];
     BOOL doSlots = [probeMode isEqualToString:@"slots"];
     BOOL doWatch = [probeMode isEqualToString:@"watch"];
+    BOOL doSleepWatch = [probeMode isEqualToString:@"sleepwatch"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1164,6 +1234,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doWatch) {
         ProbeRunWatch(info.kernelSlide, add);
+      }
+      if (doSleepWatch) {
+        ProbeRunSleepWatch(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
