@@ -1874,6 +1874,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doReclaim = [probeMode isEqualToString:@"reclaim"];
     BOOL doPte = [probeMode isEqualToString:@"pte"];
     BOOL doNocopy = [probeMode isEqualToString:@"nocopy"];
+    BOOL doRoot = [probeMode isEqualToString:@"root"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -1907,6 +1908,26 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       KRWInfo info = krw_info();
       add([NSString stringWithFormat:@"slide=%#llx base=%#llx", info.kernelSlide, info.kernelBase]);
+      if (doRoot) {
+        NSString* layoutError = nil;
+        if (!RCDemoResolveTarget(&layoutError)) {
+          add([NSString stringWithFormat:@"root: layout resolution failed: %@", layoutError ?: @"unknown"]);
+        } else {
+          NSError* rootError = nil;
+          BOOL rootPassed = krw_duo_root_call(^(NSString* line) {
+            add([@"root: " stringByAppendingString:line]);
+          }, &rootError);
+          add([NSString stringWithFormat:@"root: result=%d error=%@", rootPassed, rootError.localizedDescription ?: @"none"]);
+          if (krw_duo_worker_io_quarantined()) {
+            add(@"root: QUARANTINED - keeping the app and KRW alive; reboot the phone");
+            add(@"=== Terminus Probe quarantined ===");
+            NSString* report = [lines componentsJoinedByString:@"\n"];
+            NSString* path = ProbeReportPath();
+            if (path) [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            return;
+          }
+        }
+      }
       if (doAGX) {
         add(ProbeRead(@"agx-uat-flag(0xdb98c0)", kProbeAGXFlag, info.kernelSlide, 8));
         add(ProbeRead(@"agx-registerContextID", kProbeAGXRegisterContextID, info.kernelSlide, 16));

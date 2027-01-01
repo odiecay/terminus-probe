@@ -136,6 +136,66 @@ static BOOL RCResolveTask(const RCDemoLayout* layout, uint64_t proc, uint64_t* t
     return YES;
 }
 
+static BOOL RCValidateThreadForTask(const RCDemoLayout* layout, uint64_t proc, uint64_t task, uint64_t thread, uint64_t* troOut, uint32_t* ctidOut) {
+    uint64_t tro = 0, owner = 0, ownerProc = 0, ownerTask = 0, options = 0, astWord = 0;
+    uint32_t ctid = 0;
+    if (!layout || !RCKernelPointer(thread, layout->kernel_va_bits)) return NO;
+    if (!RCReadPointer(thread + layout->thread_t_tro, layout->kernel_va_bits, &tro) || !RCReadPointer(tro + RCThreadROOwnerOffset, layout->kernel_va_bits, &owner) ||
+        !RCReadPointer(tro + RCThreadROProcOffset, layout->kernel_va_bits, &ownerProc) || !RCReadPointer(tro + RCThreadROTaskOffset, layout->kernel_va_bits, &ownerTask) ||
+        !RCRead(thread + layout->thread_ctid, &ctid, sizeof(ctid)) || !RCRead(thread + RCThreadOptionsOffset, &options, sizeof(options)))
+        return NO;
+    if (owner != thread || ownerProc != proc || ownerTask != task || ctid == 0) return NO;
+    if (options & 0x8000ULL) return NO; // TH_IN_MACH_EXCEPTION
+    uint64_t astAddress = thread + (layout->thread_ast & ~7U);
+    if (RCRead(astAddress, &astWord, sizeof(astWord))) {
+        unsigned shift = (layout->thread_ast & 7U) * 8U;
+        if (((astWord >> shift) & 0xffffffffULL) & 0x1000ULL) return NO; // AST_GUARD already armed
+    }
+    if (troOut) *troOut = tro;
+    if (ctidOut) *ctidOut = ctid;
+    return YES;
+}
+
+BOOL RCDemoResolveWorkerThreadForProc(uint64_t proc, uint64_t* taskOut, uint64_t* threadOut, uint64_t* threadROOut, uint32_t* ctidOut, uint32_t* threadCountOut) {
+    if (!gLayoutReady || !taskOut || !threadOut || !threadROOut || !ctidOut || !RCKernelPointer(proc, gLayout.kernel_va_bits)) return NO;
+    uint64_t procRO = 0, task = 0, head = 0, cur = 0;
+    if (!RCReadPointer(proc + RCProcROOffset, gLayout.kernel_va_bits, &procRO) || !RCReadPointer(procRO + RCProcROTaskOffset, gLayout.kernel_va_bits, &task) ||
+        !RCKernelPointer(task, gLayout.kernel_va_bits))
+        return NO;
+    head = task + RCTaskThreadsOffset;
+    if (!RCReadPointer(head, gLayout.kernel_va_bits, &cur)) return NO;
+    uint64_t firstThread = 0, firstTro = 0, bestThread = 0, bestTro = 0;
+    uint32_t firstCtid = 0, bestCtid = 0, validCount = 0, rawIndex = 0;
+    for (; cur && cur != head && rawIndex < 2048; ++rawIndex) {
+        uint64_t tro = 0;
+        uint32_t ctid = 0;
+        if (RCValidateThreadForTask(&gLayout, proc, task, cur, &tro, &ctid)) {
+            if (validCount == 0) {
+                firstThread = cur;
+                firstTro = tro;
+                firstCtid = ctid;
+            }
+            if (rawIndex > 0 && ctid > bestCtid) {
+                bestThread = cur;
+                bestTro = tro;
+                bestCtid = ctid;
+            }
+            validCount++;
+        }
+        uint64_t next = 0;
+        if (!RCReadPointer(cur + gLayout.thread_task_threads, gLayout.kernel_va_bits, &next) || next == cur) break;
+        cur = next;
+    }
+    if (validCount == 0) return NO;
+    BOOL useBest = bestThread != 0;
+    *taskOut = task;
+    *threadOut = useBest ? bestThread : firstThread;
+    *threadROOut = useBest ? bestTro : firstTro;
+    *ctidOut = useBest ? bestCtid : firstCtid;
+    if (threadCountOut) *threadCountOut = validCount;
+    return YES;
+}
+
 static BOOL RCResolvePortKobject(const RCDemoLayout* layout, uint64_t task, mach_port_t name, uint64_t* object) {
     uint64_t space = 0;
     uint64_t rawTable = 0;
