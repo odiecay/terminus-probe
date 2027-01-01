@@ -19,6 +19,26 @@
 
 static void DemoLog(NSString* line) {
     NSLog(@"[Demo] %@", line);
+    static NSLock* logLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ logLock = [NSLock new]; });
+    [logLock lock];
+    @try {
+        NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs.length) {
+            NSString* file = [docs stringByAppendingPathComponent:@"remotecall-log.txt"];
+            NSFileManager* fm = [NSFileManager defaultManager];
+            if (![fm fileExistsAtPath:file]) [fm createFileAtPath:file contents:nil attributes:nil];
+            NSFileHandle* fh = [NSFileHandle fileHandleForWritingAtPath:file];
+            if (fh) {
+                [fh seekToEndOfFile];
+                NSString* text = [NSString stringWithFormat:@"%@\n", line ?: @""];
+                [fh writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            }
+        }
+    } @catch (__unused NSException* e) { }
+    [logLock unlock];
 }
 
 #pragma mark - Probe
