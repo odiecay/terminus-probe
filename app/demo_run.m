@@ -11,11 +11,28 @@
 #import <os/log.h>
 #import <sys/sysctl.h>
 #import <dlfcn.h>
+#import <crt_externs.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <pthread.h>
+#import <stdio.h>
 #import <string.h>
 #import <time.h>
 #import <unistd.h>
+
+__attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
+    int argc = *_NSGetArgc();
+    char** argv = *_NSGetArgv();
+    if (argc < 2 || !argv || !argv[1] || strcmp(argv[1], "--root-helper") != 0) return;
+    const char* outputPath = (argc >= 3 && argv[2]) ? argv[2] : "/tmp/root_helper_status.txt";
+    char status[512] = {0};
+    snprintf(status, sizeof(status), "ROOT_HELPER_OK uid=%d euid=%d gid=%d pid=%d argc=%d\n", getuid(), geteuid(), getgid(), getpid(), argc);
+    int fd = open(outputPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { write(fd, status, strlen(status)); close(fd); }
+    int rootFd = open("/private/var/root/root_helper_proof.txt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (rootFd >= 0) { write(rootFd, status, strlen(status)); close(rootFd); }
+    _exit(0);
+}
 
 static void DemoLog(NSString* line) {
     NSLog(@"[Demo] %@", line);
@@ -1918,6 +1935,10 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
             add([@"root: " stringByAppendingString:line]);
           }, &rootError);
           add([NSString stringWithFormat:@"root: result=%d error=%@", rootPassed, rootError.localizedDescription ?: @"none"]);
+          sleep(2);
+          NSString* helperStatusPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"helper-status.txt"];
+          NSString* helperStatus = [NSString stringWithContentsOfFile:helperStatusPath encoding:NSUTF8StringEncoding error:nil];
+          add([NSString stringWithFormat:@"root: helper-status=%@", helperStatus ? [helperStatus stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"ABSENT"]);
           if (krw_duo_worker_io_quarantined()) {
             add(@"root: QUARANTINED - keeping the app and KRW alive; reboot the phone");
             add(@"=== Terminus Probe quarantined ===");

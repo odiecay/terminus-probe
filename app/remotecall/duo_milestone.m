@@ -790,6 +790,78 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     RCLog(logger, @"RC ROOT RESULT pid=%u getuid=%llu geteuid=%llu open_fd=%llu write=%llu/%llu close=%llu", targetPID, uid, euid, fd, written, (unsigned long long)messageLength, closed);
     if (uid != 0 || euid != 0) return RCFail(error, 181, @"target did not report uid=0");
     if (written != messageLength || closed != 0) return RCFail(error, 182, @"remote root write or close mismatch");
+
+    uint64_t posixSpawnFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "posix_spawn");
+    uint64_t freeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "free");
+    if (!posixSpawnFn) return RCFail(error, 164, @"root proof posix_spawn symbol was unavailable");
+    NSString* helperOutput = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"helper-status.txt"];
+    NSString* executable = [NSBundle.mainBundle executablePath];
+    if (!executable.length || !helperOutput.length) return RCFail(error, 183, @"root helper paths were unavailable");
+    const char* arg0 = executable.lastPathComponent.UTF8String ?: "Terminus";
+    const char* arg1 = "--root-helper";
+    const char* arg2 = helperOutput.fileSystemRepresentation;
+    const char* env0 = "HOME=/private/var/root";
+    const char* env1 = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+
+    char spawnTable[0x800] = {0};
+    size_t spawnLength = 0;
+    size_t exeOff = 0, arg0Off = 0, arg1Off = 0, arg2Off = 0, env0Off = 0, env1Off = 0;
+    if (!RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, executable.fileSystemRepresentation, &exeOff) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg0, &arg0Off) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg1, &arg1Off) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, arg2, &arg2Off) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, env0, &env0Off) ||
+        !RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, env1, &env1Off))
+        return RCFail(error, 183, @"root helper spawn table was too large");
+    size_t alignedLength = (spawnLength + 7) & ~(size_t)7;
+    size_t argvOff = alignedLength;
+    size_t envpOff = argvOff + 4 * sizeof(uint64_t);
+    size_t pidOff = envpOff + 3 * sizeof(uint64_t);
+    size_t spawnBufferSize = pidOff + 16;
+    char* spawnImage = calloc(1, spawnBufferSize);
+    if (!spawnImage) return RCFail(error, 183, @"root helper spawn buffer allocation failed");
+    uint64_t* argvTable = (uint64_t*)(void*)(spawnImage + argvOff);
+    uint64_t* envpTable = (uint64_t*)(void*)(spawnImage + envpOff);
+    uint64_t remoteBuffer = 0;
+    arguments[0] = spawnBufferSize;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, mallocFn, arguments, 1, NULL, 0, &remoteBuffer, error, @"spawn-malloc") || !remoteBuffer) {
+        free(spawnImage);
+        return NO;
+    }
+    /* Table layout is fixed up after the remote buffer address is known. */
+    memcpy(spawnImage, spawnTable, spawnLength);
+    argvTable[0] = remoteBuffer + arg0Off;
+    argvTable[1] = remoteBuffer + arg1Off;
+    argvTable[2] = remoteBuffer + arg2Off;
+    argvTable[3] = 0;
+    envpTable[0] = remoteBuffer + env0Off;
+    envpTable[1] = remoteBuffer + env1Off;
+    envpTable[2] = 0;
+    size_t imageLength = spawnBufferSize;
+    for (size_t offset = 0; offset < imageLength; offset += RCProofChunkSize) {
+        uint64_t savedRegisters[RCProofRegisterCount] = {0};
+        size_t amount = MIN(sizeof(savedRegisters), imageLength - offset);
+        memcpy(savedRegisters, spawnImage + offset, amount);
+        arguments[0] = remoteBuffer + offset;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setjmpFn, arguments, 1, savedRegisters, RCProofRegisterCount, NULL, error, @"spawn-copy")) {
+            free(spawnImage);
+            return NO;
+        }
+    }
+    free(spawnImage);
+    uint64_t spawnResult = UINT64_MAX;
+    arguments[0] = remoteBuffer + pidOff;
+    arguments[1] = remoteBuffer + exeOff;
+    arguments[2] = 0;
+    arguments[3] = 0;
+    arguments[4] = remoteBuffer + argvOff;
+    arguments[5] = remoteBuffer + envpOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &spawnResult, error, @"spawn-posix_spawn")) {
+        return NO;
+    }
+    RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s status=%@ ret=%llu", executable, arg1, helperOutput, spawnResult);
+    if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
+    (void)freeFn;
     return YES;
 }
 
