@@ -1,0 +1,73 @@
+name: Build Probe IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-probe-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | head -40
+
+      - name: Build Terminus Probe
+        run: >-
+          xcodebuild
+          -project Terminus.xcodeproj
+          -scheme Terminus
+          -configuration Release
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/Terminus"
+          CODE_SIGNING_ALLOWED=NO
+          clean build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          mkdir -p "$RUNNER_TEMP/TerminusIPA/Payload"
+          cp -R "$RUNNER_TEMP/Terminus/Build/Products/Release-iphoneos/Terminus.app" \
+            "$RUNNER_TEMP/TerminusIPA/Payload/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/TerminusIPA/Payload" artifacts/TerminusProbe.ipa
+          ls -l artifacts
+
+      - name: Upload probe IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TerminusProbe-unsigned
+          path: artifacts/TerminusProbe.ipa
+          if-no-files-found: error
+
+      - name: Publish latest probe build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag=probe-latest
+          release_title="Latest probe build"
+          release_notes="Unsigned probe IPA built from [$GITHUB_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)."
+          if gh release view "$release_tag" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$release_tag" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release upload "$release_tag" artifacts/TerminusProbe.ipa --clobber
+            gh release edit "$release_tag" --target "$GITHUB_SHA" --title "$release_title" --notes "$release_notes" --latest
+          else
+            gh release create "$release_tag" artifacts/TerminusProbe.ipa --target "$GITHUB_SHA" --title "$release_title" --notes "$release_notes" --latest
+          fi

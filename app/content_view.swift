@@ -1,0 +1,87 @@
+import SwiftUI
+import UIKit
+
+@main
+struct TerminusApp: App {
+    var body: some Scene { WindowGroup { ContentView() } }
+}
+
+struct ContentView: View {
+    @State private var running = false
+    @State private var status = "READY"
+    @State private var report = ""
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 14) {
+                Text("Terminus Probe").font(.system(size: 26, weight: .bold, design: .monospaced))
+                Text("Kernel R/W + AGX/SPTM UAT probe").font(.system(size: 12, design: .monospaced))
+                Text(status).font(.system(size: 13, design: .monospaced))
+                runButton("KRW POC") { run(remoteCall: false) }
+                runButton("REMOTECALL") { run(remoteCall: true) }
+                runButton("PROBE") { runProbe() }
+                ScrollView {
+                    Text(report)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .foregroundStyle(Color.white)
+            .padding(20)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if automatic("--krw-only") { run(remoteCall: false) }
+            else if automatic("--auto-run") { run(remoteCall: true) }
+            else if automatic("--probe") { runProbe() }
+        }
+    }
+    private func automatic(_ argument: String) -> Bool { CommandLine.arguments.contains(argument) }
+    private func runButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+            .foregroundStyle(Color.black)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(Color.white)
+            .disabled(running)
+            .opacity(running ? 0.55 : 1)
+    }
+    private func runProbe() {
+        guard !running else { return }
+        running = true
+        status = "RUNNING PROBE"
+        report = "starting probe..."
+        UIApplication.shared.isIdleTimerDisabled = true
+        ProbeRun { success, text in
+            DispatchQueue.main.async {
+                running = false
+                status = success ? "PROBE COMPLETE" : "PROBE FAILED"
+                report = text
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+    private func run(remoteCall: Bool) {
+        guard !running else { return }
+        running = true
+        status = remoteCall ? "RUNNING REMOTECALL" : "STARTING KRW"
+        UIApplication.shared.isIdleTimerDisabled = true
+        DemoRun(remoteCall) { success in
+            DispatchQueue.main.async {
+                running = false
+                status = success ? (remoteCall ? "REMOTECALL COMPLETE" : "KRW PASS") : "FAILED"
+                UIApplication.shared.isIdleTimerDisabled = false
+                let automaticRun = automatic("--auto-run") || automatic("--krw-only")
+                if !success { if automaticRun { exit(1) }; return }
+                if !remoteCall { if automatic("--krw-only") { exit(0) }; return }
+                // The overlay belongs to SpringBoard, so it remains after this app exits.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    UIApplication.shared.perform(NSSelectorFromString("suspend"))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
+                }
+            }
+        }
+    }
+}
