@@ -335,6 +335,18 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     strlcpy(docsDir, outputPath, sizeof(docsDir));
     char* lastSlash = strrchr(docsDir, '/');
     if (lastSlash) *lastSlash = '\0';
+    chmod(docsDir, 0777);
+    {
+        static const char* const worldFiles[] = {
+            "sbx-hold.txt", "spawn-profile.txt", "sileo-container.txt",
+            "tok_root_all_rw", "tok_jb_rw", "tok_root_rw", "tok_tmp_rw", "tok_mobile_rw", "tok_jb_exec"
+        };
+        for (size_t wi = 0; wi < sizeof(worldFiles) / sizeof(worldFiles[0]); ++wi) {
+            char worldPath[1200] = {0};
+            snprintf(worldPath, sizeof(worldPath), "%s/%s", docsDir, worldFiles[wi]);
+            chmod(worldPath, 0666);
+        }
+    }
 
     static const char* const tokenNames[] = {
         "tok_root_all_rw", "tok_jb_rw", "tok_root_rw", "tok_tmp_rw", "tok_mobile_rw", "tok_jb_exec"
