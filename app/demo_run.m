@@ -1180,6 +1180,10 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
         }
         keeper.label = @"keeper";
         outBuf.label = @"out";
+        if (keeper.contents) {
+            ((uint32_t*)keeper.contents)[0] = 0xAAAAAAAAu;
+            ((uint32_t*)keeper.contents)[1] = 0xBBBBBBBBu;
+        }
         uint64_t keeperAddr = (uint64_t)keeper.gpuAddress;
         add([NSString stringWithFormat:@"stale: keeper gpu=%#llx out gpu=%#llx", (unsigned long long)keeperAddr,
              (unsigned long long)outBuf.gpuAddress]);
@@ -1191,6 +1195,8 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
             victimAddr = (uint64_t)victim.gpuAddress;
             add([NSString stringWithFormat:@"stale: victim gpu=%#llx contents=%p", (unsigned long long)victimAddr, victim.contents]);
             if (victim && victim.contents) {
+                ((uint32_t*)victim.contents)[0] = 0x12345678u;
+                ((uint32_t*)victim.contents)[1] = 0x87654321u;
                 uint32_t idx = 0, val = 0x11111111u;
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1237,12 +1243,12 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
         }
 
         /* Dump the whole 16 KiB page behind the released GVA and summarize non-zero words. */
-        void (^dumpStale)(NSString*) = ^(NSString* tag) {
+        void (^dumpStaleAt)(NSString*, long) = ^(NSString* tag, long dd) {
             id<MTLCommandBuffer> dcb = [q commandBuffer];
             id<MTLComputeCommandEncoder> denc = [dcb computeCommandEncoder];
             [denc setComputePipelineState:dumpPso];
             [denc setBuffer:keeper offset:0 atIndex:0];
-            [denc setBytes:&delta length:sizeof(delta) atIndex:1];
+            [denc setBytes:&dd length:sizeof(dd) atIndex:1];
             [denc setBuffer:outBuf offset:0 atIndex:2];
             [denc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
             [denc endEncoding];
@@ -1253,14 +1259,14 @@ static void ProbeRunStale(uint64_t slide, void (^add)(NSString*)) {
             NSMutableString* first = [NSMutableString string];
             for (int i = 0; i < 4096; ++i) {
                 if (w[i]) {
+                    if (nz < 8) [first appendFormat:@"[%d]=%08x ", i, w[i]];
                     nz++;
-                    if (nz <= 10) [first appendFormat:@"[%d]=%08x ", i, w[i]];
                 }
             }
             add([NSString stringWithFormat:@"stale: dump %@ status=%ld nz=%d %@", tag, (long)dcb.status, nz, first]);
         };
-
-        dumpStale(@"after-release");
+        dumpStaleAt(@"keeper-self", 0);
+        dumpStaleAt(@"after-release", delta);
 
         /* Phase 2: allocate anonymous user pages (no new MTLBuffers => victim GVA is not remapped). */
         enum { kUserPages = 512 };
