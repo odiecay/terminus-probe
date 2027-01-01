@@ -471,6 +471,27 @@ static void ProbeChurnCalibration(ProbeChurnState* st, void (^add)(NSString*)) {
         st->svcClose(c);
         usleep(150000);
     }
+    /* First actual GPU work: context activation may register the context ID here. */
+    if (st->queuesPtr && st->poolPtr && st->psoPtr) {
+        @autoreleasepool {
+            NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st->queuesPtr;
+            NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st->poolPtr;
+            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st->psoPtr;
+            if (queues.count && pool.count && pso) {
+                id<MTLCommandQueue> q = queues[0];
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:pool[0] offset:0 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                add([NSString stringWithFormat:@"churn: metal submit status=%ld", (long)cb.status]);
+            }
+        }
+        usleep(300000);
+    }
     add([NSString stringWithFormat:@"churn: calibration queues made=%d deleted=%d tempConns=%d connQueues=%d",
          made, deleted, conns, connQueues]);
 }
