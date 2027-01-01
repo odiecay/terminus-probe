@@ -556,7 +556,7 @@ static void ProbeChurnStorm(ProbeChurnState* st, uint64_t handoffVA, uint64_t tt
     add(@"churn: storm stopped");
 }
 
-static void ProbeRunChurn(uint64_t slide, void (^add)(NSString*)) {
+static void ProbeRunChurn(uint64_t slide, BOOL doStorm, void (^add)(NSString*)) {
     add(@"--- IOUAT globals + shared regions ---");
     add(ProbeRead(@"iouat-globals[0]", kProbeIOUATGlobals, slide, 0x10));
     add(ProbeRead(@"iouat-globals[1]", kProbeIOUATGlobals + 0x10, slide, 0x10));
@@ -612,8 +612,10 @@ static void ProbeRunChurn(uint64_t slide, void (^add)(NSString*)) {
          (unsigned long long)debugAfterRestore]);
 
     if (started) {
-        if (st.queueInSz && st.nConns) {
+        if (doStorm && st.queueInSz && st.nConns) {
             ProbeChurnStorm(&st, handoffVA, ttbatVA, add);
+        } else {
+            add(@"churn: storm skipped");
         }
         add(@"--- regions after storm ---");
         ProbeRegionDump(@"ttbat", ttbatVA, add);
@@ -639,7 +641,8 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doAGX = ![probeMode isEqualToString:@"sptm"];
     BOOL doSPTM = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"sptm"];
     BOOL doMetal = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"metal"];
-    BOOL doChurn = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"churn"];
+    BOOL doStorm = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"churn"];
+    BOOL doChurn = doStorm || [probeMode isEqualToString:@"ctxid"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -711,7 +714,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
 
       if (doChurn) {
-        ProbeRunChurn(info.kernelSlide, add);
+        ProbeRunChurn(info.kernelSlide, doStorm, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
