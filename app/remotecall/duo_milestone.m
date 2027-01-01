@@ -1388,55 +1388,63 @@ static BOOL RCRunDuoRemoteCall(const char* targetName, BOOL rootProof, krw_log_b
                 operationError = targetTroError;
                 goto cleanup;
             }
-            if (!RCReadPointer(dummyThread + o->thread_t_tro, &liveDummyTro, &operationError, @"live dummy thread_ro for handler clear") ||
-                !RCReadPointer(liveTargetTro + RCThreadROOwnerOffset, &liveOwner, &operationError, @"live thread_ro owner") ||
-                !RCReadPointer(liveTargetTro + RCThreadROProcOffset, &liveProc, &operationError, @"live thread_ro proc") ||
-                !RCReadPointer(liveTargetTro + RCThreadROTaskOffset, &liveTask, &operationError, @"live thread_ro task") ||
-                !RCRead64(liveTargetTro + RCThreadROActionsOffset, &liveActions, &operationError, @"live thread_ro exception actions") || liveOwner != targetThread || liveProc != targetProc ||
-                liveTask != targetTask) {
-                if (!operationError) operationError = RCError(170, @"live target thread_ro did not match before handler clear");
-                goto cleanup;
-            }
-            if (liveActions != 0) {
-                BOOL clearMayHaveChangedActions = NO;
-                BOOL clearDummyMutexSafe = YES;
-                if (!RCSetExceptionPortWithTRODance(selfTask, liveTargetTro, dummyThreadMach, dummyThread, liveDummyTro, masks, MACH_PORT_NULL, NULL, &clearMayHaveChangedActions, &clearDummyMutexSafe,
-                                                    logger, &operationError)) {
-                    if (!clearDummyMutexSafe) dummyMutexSafe = NO;
+            BOOL liveFieldsRead =
+                RCReadPointer(dummyThread + o->thread_t_tro, &liveDummyTro, &operationError, @"live dummy thread_ro for handler clear") &&
+                RCReadPointer(liveTargetTro + RCThreadROOwnerOffset, &liveOwner, &operationError, @"live thread_ro owner") &&
+                RCReadPointer(liveTargetTro + RCThreadROProcOffset, &liveProc, &operationError, @"live thread_ro proc") &&
+                RCReadPointer(liveTargetTro + RCThreadROTaskOffset, &liveTask, &operationError, @"live thread_ro task") &&
+                RCRead64(liveTargetTro + RCThreadROActionsOffset, &liveActions, &operationError, @"live thread_ro exception actions");
+            if (!liveFieldsRead || liveOwner != targetThread || liveProc != targetProc || liveTask != targetTask) {
+                if (!RCDuoTaskHasThread(targetTask, targetThread)) {
+                    targetNoPtrauthEnabled = NO;
+                    actionsMayBeInstalled = NO;
+                    RCLog(logger, @"RC DUO CLEANUP target_thread_exited=1 handler_gone=2");
+                } else {
+                    if (!operationError) operationError = RCError(170, @"live target thread_ro did not match before handler clear");
                     goto cleanup;
                 }
-                if (!clearDummyMutexSafe) {
-                    dummyMutexSafe = NO;
-                    operationError = RCError(170, @"handler-clear dummy mutex was not released");
+            } else {
+                if (liveActions != 0) {
+                    BOOL clearMayHaveChangedActions = NO;
+                    BOOL clearDummyMutexSafe = YES;
+                    if (!RCSetExceptionPortWithTRODance(selfTask, liveTargetTro, dummyThreadMach, dummyThread, liveDummyTro, masks, MACH_PORT_NULL, NULL, &clearMayHaveChangedActions, &clearDummyMutexSafe,
+                                                        logger, &operationError)) {
+                        if (!clearDummyMutexSafe) dummyMutexSafe = NO;
+                        goto cleanup;
+                    }
+                    if (!clearDummyMutexSafe) {
+                        dummyMutexSafe = NO;
+                        operationError = RCError(170, @"handler-clear dummy mutex was not released");
+                        goto cleanup;
+                    }
+                    if (!RCQuiesceTransport(180000, &operationError, @"post-handler-clear")) goto cleanup;
+                }
+                uint64_t clearedTro = 0, clearedOwner = 0;
+                uint64_t clearedProc = 0, clearedTask = 0, clearedActions = 0;
+                if (!RCReadPointer(targetThread + o->thread_t_tro, &clearedTro, &operationError, @"cleared target thread_ro") ||
+                    !RCReadPointer(clearedTro + RCThreadROOwnerOffset, &clearedOwner, &operationError, @"cleared thread_ro owner") ||
+                    !RCReadPointer(clearedTro + RCThreadROProcOffset, &clearedProc, &operationError, @"cleared thread_ro proc") ||
+                    !RCReadPointer(clearedTro + RCThreadROTaskOffset, &clearedTask, &operationError, @"cleared thread_ro task") ||
+                    !RCRead64(clearedTro + RCThreadROActionsOffset, &clearedActions, &operationError, @"cleared thread_ro exception actions") || clearedOwner != targetThread || clearedProc != targetProc ||
+                    clearedTask != targetTask) {
+                    if (!operationError) operationError = RCError(170, @"target thread_ro did not match after handler clear");
                     goto cleanup;
                 }
-                if (!RCQuiesceTransport(180000, &operationError, @"post-handler-clear")) goto cleanup;
+                BOOL clearedActionPorts = NO;
+                if (!RCExceptionActionPortsAreClear(clearedActions, masks, o->exception_action_size, &clearedActionPorts, &operationError, @"cleared target exception actions") || !clearedActionPorts) {
+                    if (!operationError) operationError = RCError(170, @"target exception-action ports did not clear through XNU");
+                    goto cleanup;
+                }
+                uint64_t restoredMachineFlags = targetOriginalMachineFlagsWord;
+                uint64_t machineFlagsReadback = 0;
+                if (!RCWrite64(targetThread + RCThreadMachineFlagsOffset, restoredMachineFlags, &operationError, @"target machine flags restore") ||
+                    !RCRead64(targetThread + RCThreadMachineFlagsOffset, &machineFlagsReadback, &operationError, @"target machine flags restore readback") || machineFlagsReadback != restoredMachineFlags) {
+                    if (!operationError) operationError = RCError(170, @"target machine flags did not restore");
+                    goto cleanup;
+                }
+                targetNoPtrauthEnabled = NO;
+                actionsMayBeInstalled = NO;
             }
-            uint64_t clearedTro = 0, clearedOwner = 0;
-            uint64_t clearedProc = 0, clearedTask = 0, clearedActions = 0;
-            if (!RCReadPointer(targetThread + o->thread_t_tro, &clearedTro, &operationError, @"cleared target thread_ro") ||
-                !RCReadPointer(clearedTro + RCThreadROOwnerOffset, &clearedOwner, &operationError, @"cleared thread_ro owner") ||
-                !RCReadPointer(clearedTro + RCThreadROProcOffset, &clearedProc, &operationError, @"cleared thread_ro proc") ||
-                !RCReadPointer(clearedTro + RCThreadROTaskOffset, &clearedTask, &operationError, @"cleared thread_ro task") ||
-                !RCRead64(clearedTro + RCThreadROActionsOffset, &clearedActions, &operationError, @"cleared thread_ro exception actions") || clearedOwner != targetThread || clearedProc != targetProc ||
-                clearedTask != targetTask) {
-                if (!operationError) operationError = RCError(170, @"target thread_ro did not match after handler clear");
-                goto cleanup;
-            }
-            BOOL clearedActionPorts = NO;
-            if (!RCExceptionActionPortsAreClear(clearedActions, masks, o->exception_action_size, &clearedActionPorts, &operationError, @"cleared target exception actions") || !clearedActionPorts) {
-                if (!operationError) operationError = RCError(170, @"target exception-action ports did not clear through XNU");
-                goto cleanup;
-            }
-            uint64_t restoredMachineFlags = targetOriginalMachineFlagsWord;
-            uint64_t machineFlagsReadback = 0;
-            if (!RCWrite64(targetThread + RCThreadMachineFlagsOffset, restoredMachineFlags, &operationError, @"target machine flags restore") ||
-                !RCRead64(targetThread + RCThreadMachineFlagsOffset, &machineFlagsReadback, &operationError, @"target machine flags restore readback") || machineFlagsReadback != restoredMachineFlags) {
-                if (!operationError) operationError = RCError(170, @"target machine flags did not restore");
-                goto cleanup;
-            }
-            targetNoPtrauthEnabled = NO;
-            actionsMayBeInstalled = NO;
         }
     }
     RCLog(logger, @"RC DUO PASS target=%s function=remote-call pid=%d thread=0x%016llx restore=state,fields,task-guard,machine-flags handler=cleared", targetName, observedPID, targetThread);
