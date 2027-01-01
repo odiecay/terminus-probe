@@ -37,6 +37,7 @@ struct ContentView: View {
             else if automatic("--auto-run") { run(remoteCall: true) }
             else if automatic("--probe-sptm") { runProbe(mode: "sptm") }
             else if automatic("--probe-metal") { runProbe(mode: "metal") }
+            else if automatic("--probe-churn") { runProbe(mode: "churn") }
             else if automatic("--probe-reads") { runProbe(mode: "reads") }
             else if automatic("--probe") { runProbe(mode: "full") }
         }

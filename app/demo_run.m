@@ -5,10 +5,13 @@
 #import "remotecall/duo_milestone.h"
 
 #import <mach-o/loader.h>
+#import <mach/mach.h>
 #import <Metal/Metal.h>
 #import <os/log.h>
 #import <sys/sysctl.h>
+#import <dlfcn.h>
 #import <errno.h>
+#import <pthread.h>
 #import <string.h>
 #import <unistd.h>
 
@@ -115,12 +118,469 @@ static void ProbeReportAppend(NSString* line) {
     [handle closeFile];
 }
 
+#pragma mark - IOUAT telemetry + AGXAccelerator churn (probe v3)
+
+static const uint64_t kProbeIOUATGlobals = 0xfffffff00ad6a510ULL;  /* u32 mode, u64 bootstrap, u32 debug, pad, ... */
+static const uint64_t kProbeIOUATDebug = 0xfffffff00ad6a520ULL;    /* iouat_debug: bit0 map/unmap logs, bit1 ctxid/commit logs */
+static const uint64_t kProbeIOUATRegions = 0xfffffff00ad2c170ULL;  /* lock, shared, l2, ttbat, handoff pointers */
+static const uint64_t kProbeIOUATSharedPtr = 0xfffffff00ad2c178ULL;
+static const uint64_t kProbeIOUATL2Ptr = 0xfffffff00ad2c180ULL;
+static const uint64_t kProbeIOUATTtbatPtr = 0xfffffff00ad2c188ULL;
+static const uint64_t kProbeIOUATHandoffPtr = 0xfffffff00ad2c190ULL;
+
+typedef CFMutableDictionaryRef (*ProbeSvcMatchingFn)(const char*);
+typedef mach_port_t (*ProbeGetMatchingFn)(mach_port_t, CFTypeRef);
+typedef kern_return_t (*ProbeSvcOpenFn)(mach_port_t, task_port_t, uint32_t, mach_port_t*);
+typedef kern_return_t (*ProbeCallMethodFn)(mach_port_t, uint32_t, const uint64_t*, uint32_t,
+                                           const void*, size_t, uint64_t*, uint32_t*, void*, size_t*);
+typedef kern_return_t (*ProbeSvcCloseFn)(mach_port_t);
+typedef kern_return_t (*ProbeObjRelFn)(mach_port_t);
+
+typedef struct {
+    volatile int stop;
+    volatile uint64_t qCreate, qDel, qFail, rCreate, rDel, rFail, gpuCommits, connOpen, connClose, connFail;
+    volatile uint32_t queueInSz;
+    mach_port_t svc;
+    mach_port_t ctrl;
+    mach_port_t conns[8];
+    int nConns;
+    ProbeCallMethodFn callMethod;
+    ProbeSvcOpenFn svcOpen;
+    ProbeSvcCloseFn svcClose;
+    ProbeObjRelFn objRel;
+    void* poolPtr;
+    void* queuesPtr;
+    void* psoPtr;
+} ProbeChurnState;
+
+typedef struct {
+    ProbeChurnState* st;
+    mach_port_t conn;
+    int role; /* 0 resource churn, 1 queue churn, 2 Metal compute, 3 connection open/close churn */
+    uint32_t seed;
+} ProbeWorkerArg;
+
+static BOOL ProbeReadU64(uint64_t address, uint64_t* out) {
+    uint64_t value = 0;
+    if (krw_kreadbuf(address, &value, sizeof(value)) != KRWStatusOK) return NO;
+    *out = value;
+    return YES;
+}
+
+static void ProbeDumpSlice(NSString* name, uint64_t base, uint64_t off, size_t len, void (^add)(NSString*)) {
+    if (!base) {
+        add([NSString stringWithFormat:@"READ %@+%#llx base=NULL", name, (unsigned long long)off]);
+        return;
+    }
+    uint8_t bytes[32] = {0};
+    if (len > sizeof(bytes)) len = sizeof(bytes);
+    uint64_t address = base + off;
+    if (krw_kreadbuf(address, bytes, len) != KRWStatusOK) {
+        add([NSString stringWithFormat:@"READ %@+%#llx @%#llx FAILED err=%@", name, (unsigned long long)off,
+             (unsigned long long)address, krw_last_error()]);
+        return;
+    }
+    add([NSString stringWithFormat:@"READ %@+%#llx @%#llx = %@", name, (unsigned long long)off,
+         (unsigned long long)address, ProbeHexBytes(bytes, len)]);
+}
+
+static void ProbeRegionDump(NSString* name, uint64_t base, void (^add)(NSString*)) {
+    if (!base) {
+        add([NSString stringWithFormat:@"region %@ = NULL", name]);
+        return;
+    }
+    ProbeDumpSlice(name, base, 0x00, 0x20, add);
+    ProbeDumpSlice(name, base, 0x60, 0x30, add);
+    ProbeDumpSlice(name, base, 0x130, 0x20, add);
+    ProbeDumpSlice(name, base, 0x630, 0x30, add);
+}
+
+static void ProbeRegionSample(NSString* name, uint64_t base, uint64_t tms, void (^add)(NSString*)) {
+    if (!base) return;
+    uint8_t h[0x20] = {0}, m[0x30] = {0}, t[0x30] = {0};
+    if (krw_kreadbuf(base, h, sizeof(h)) != KRWStatusOK) {
+        add([NSString stringWithFormat:@"SAMPLE %@ t=%llums read-fail err=%@", name, (unsigned long long)tms, krw_last_error()]);
+        return;
+    }
+    krw_kreadbuf(base + 0x60, m, sizeof(m));
+    krw_kreadbuf(base + 0x630, t, sizeof(t));
+    uint64_t q0 = 0, q60 = 0;
+    uint32_t active = 0, q80 = 0;
+    memcpy(&q0, h, 8);
+    memcpy(&active, h + 0x18, 4);
+    memcpy(&q60, m, 8);
+    memcpy(&q80, m + 0x20, 4);
+    add([NSString stringWithFormat:@"SAMPLE %@ t=%llums q0=%#llx active=%#x q60=%#llx q80=%#x powered=%u gate=%u",
+         name, (unsigned long long)tms, (unsigned long long)q0, active, (unsigned long long)q60, q80,
+         (unsigned)t[8], (unsigned)t[0x18]]);
+}
+
+static void* ProbeChurnWorker(void* arg) {
+    ProbeWorkerArg* wa = (ProbeWorkerArg*)arg;
+    ProbeChurnState* st = wa->st;
+    @autoreleasepool {
+        if (wa->role == 2) {
+            NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st->queuesPtr;
+            NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st->poolPtr;
+            id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st->psoPtr;
+            if (queues.count == 0 || pool.count == 0 || !pso) return NULL;
+            id<MTLCommandQueue> q = queues[wa->seed % queues.count];
+            uint64_t it = wa->seed * 31;
+            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+                @autoreleasepool {
+                    id<MTLBuffer> buf = pool[it % pool.count];
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    if (!cb) { usleep(200); continue; }
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    if (enc) {
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:buf offset:0 atIndex:0];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc endEncoding];
+                    }
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    ++it;
+                    __sync_fetch_and_add(&st->gpuCommits, 1);
+                }
+            }
+        } else if (wa->role == 1) {
+            uint8_t qIn[0x410];
+            memset(qIn, 0, sizeof(qIn));
+            uint8_t outB[16];
+            uint32_t qSz = st->queueInSz;
+            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+                memset(outB, 0, sizeof(outB));
+                size_t osz = 16;
+                kern_return_t kr = st->callMethod(wa->conn, 6, NULL, 0, qIn, qSz, NULL, NULL, outB, &osz);
+                if (kr == KERN_SUCCESS) {
+                    uint64_t qid = 0;
+                    memcpy(&qid, outB, 8);
+                    uint64_t din[1] = {(uint32_t)qid};
+                    __sync_fetch_and_add(&st->qCreate, 1);
+                    st->callMethod(wa->conn, 7, din, 1, NULL, 0, NULL, NULL, NULL, NULL);
+                    __sync_fetch_and_add(&st->qDel, 1);
+                } else {
+                    __sync_fetch_and_add(&st->qFail, 1);
+                }
+            }
+        } else if (wa->role == 3) {
+            uint8_t qIn[0x410];
+            memset(qIn, 0, sizeof(qIn));
+            uint8_t outB[16];
+            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+                mach_port_t c = MACH_PORT_NULL;
+                kern_return_t kr = st->svcOpen(st->svc, mach_task_self(), 1, &c);
+                if (kr != KERN_SUCCESS || !c) {
+                    __sync_fetch_and_add(&st->connFail, 1);
+                    usleep(200);
+                    continue;
+                }
+                __sync_fetch_and_add(&st->connOpen, 1);
+                if (st->queueInSz) {
+                    memset(outB, 0, sizeof(outB));
+                    size_t osz = 16;
+                    kern_return_t qkr = st->callMethod(c, 6, NULL, 0, qIn, st->queueInSz, NULL, NULL, outB, &osz);
+                    if (qkr == KERN_SUCCESS) {
+                        uint64_t qid = 0;
+                        memcpy(&qid, outB, 8);
+                        uint64_t din[1] = {(uint32_t)qid};
+                        st->callMethod(c, 7, din, 1, NULL, 0, NULL, NULL, NULL, NULL);
+                    }
+                }
+                st->svcClose(c);
+                __sync_fetch_and_add(&st->connClose, 1);
+                usleep(1000);
+            }
+        } else {
+            uint8_t rIn[0x100];
+            memset(rIn, 0, sizeof(rIn));
+            uint64_t sz72 = 0x4000;
+            memcpy(rIn + 72, &sz72, 8);
+            uint8_t outB[0x1000];
+            while (!__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+                memset(outB, 0, sizeof(outB));
+                size_t osz = sizeof(outB);
+                kern_return_t kr = st->callMethod(wa->conn, 8, NULL, 0, rIn, sizeof(rIn), NULL, NULL, outB, &osz);
+                if (kr == KERN_SUCCESS) {
+                    uint32_t rid = 0;
+                    memcpy(&rid, outB + 36, 4);
+                    if (rid) {
+                        __sync_fetch_and_add(&st->rCreate, 1);
+                        uint64_t din[1] = {rid};
+                        st->callMethod(wa->conn, 9, din, 1, NULL, 0, NULL, NULL, NULL, NULL);
+                        __sync_fetch_and_add(&st->rDel, 1);
+                    }
+                } else {
+                    __sync_fetch_and_add(&st->rFail, 1);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static BOOL ProbeChurnStart(ProbeChurnState* st, void (^add)(NSString*)) {
+    memset(st, 0, sizeof(*st));
+    void* ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    if (!ioKit) {
+        add(@"churn: dlopen IOKit failed");
+        return NO;
+    }
+    ProbeSvcMatchingFn svcMatching = (ProbeSvcMatchingFn)dlsym(ioKit, "IOServiceMatching");
+    ProbeGetMatchingFn getMatching = (ProbeGetMatchingFn)dlsym(ioKit, "IOServiceGetMatchingService");
+    st->svcOpen = (ProbeSvcOpenFn)dlsym(ioKit, "IOServiceOpen");
+    st->callMethod = (ProbeCallMethodFn)dlsym(ioKit, "IOConnectCallMethod");
+    st->svcClose = (ProbeSvcCloseFn)dlsym(ioKit, "IOServiceClose");
+    st->objRel = (ProbeObjRelFn)dlsym(ioKit, "IOObjectRelease");
+    if (!svcMatching || !getMatching || !st->svcOpen || !st->callMethod || !st->svcClose || !st->objRel) {
+        add(@"churn: IOKit symbols missing");
+        return NO;
+    }
+    CFMutableDictionaryRef md = svcMatching("AGXAccelerator");
+    mach_port_t svc = md ? getMatching(MACH_PORT_NULL, md) : 0;
+    if (!svc) {
+        md = svcMatching("AGXAcceleratorG15P_B0");
+        svc = md ? getMatching(MACH_PORT_NULL, md) : 0;
+    }
+    add([NSString stringWithFormat:@"churn: AGXAccelerator svc=%u", (unsigned)svc]);
+    if (!svc) return NO;
+    st->svc = svc;
+    mach_port_t ctrl = MACH_PORT_NULL;
+    if (st->svcOpen(svc, mach_task_self(), 1, &ctrl) != KERN_SUCCESS || !ctrl) {
+        add(@"churn: IOServiceOpen ct=1 failed");
+        return NO;
+    }
+    st->ctrl = ctrl;
+    uint8_t o8[32] = {0};
+    size_t os8 = 8;
+    kern_return_t k3 = st->callMethod(ctrl, 3, NULL, 0, NULL, 0, NULL, NULL, o8, &os8);
+    os8 = 16;
+    kern_return_t k5 = st->callMethod(ctrl, 5, NULL, 0, NULL, 0, NULL, NULL, o8, &os8);
+    add([NSString stringWithFormat:@"churn: sanity sel3=0x%x sel5=0x%x", (unsigned)k3, (unsigned)k5]);
+
+    uint32_t queueInSz = 0;
+    uint8_t qBuf[0x1000] = {0}, qOut[16] = {0};
+    for (uint32_t sz = 0x408; sz <= 0x800; sz += 8) {
+        size_t osz = 16;
+        kern_return_t kr = st->callMethod(ctrl, 6, NULL, 0, qBuf, sz, NULL, NULL, qOut, &osz);
+        if (kr != (kern_return_t)0xe00002c2u) {
+            add([NSString stringWithFormat:@"churn: sel6 size=0x%x kr=0x%x", sz, (unsigned)kr]);
+            if (kr == KERN_SUCCESS) {
+                uint64_t qid = 0;
+                memcpy(&qid, qOut, 8);
+                uint64_t din[1] = {(uint32_t)qid};
+                kern_return_t dkr = st->callMethod(ctrl, 7, din, 1, NULL, 0, NULL, NULL, NULL, NULL);
+                add([NSString stringWithFormat:@"churn: sel7 kr=0x%x", (unsigned)dkr]);
+            }
+            queueInSz = sz;
+            break;
+        }
+    }
+    st->queueInSz = queueInSz;
+    add([NSString stringWithFormat:@"churn: queueInSz=0x%x", queueInSz]);
+    if (queueInSz) {
+        for (int i = 0; i < 8; ++i) {
+            mach_port_t c = MACH_PORT_NULL;
+            if (st->svcOpen(svc, mach_task_self(), 1, &c) != KERN_SUCCESS || !c) break;
+            st->conns[st->nConns++] = c;
+        }
+        add([NSString stringWithFormat:@"churn: worker conns=%d", st->nConns]);
+    }
+
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        NSMutableArray<id<MTLCommandQueue>>* qs = [NSMutableArray arrayWithCapacity:4];
+        NSMutableArray<id<MTLBuffer>>* pool = [NSMutableArray arrayWithCapacity:32];
+        id<MTLComputePipelineState> pso = nil;
+        if (dev) {
+            for (int i = 0; i < 4; ++i) {
+                id<MTLCommandQueue> q = [dev newCommandQueue];
+                if (q) [qs addObject:q];
+            }
+            for (int i = 0; i < 32; ++i) {
+                id<MTLBuffer> b = [dev newBufferWithLength:0x4000 options:MTLResourceStorageModePrivate];
+                if (b) [pool addObject:b];
+            }
+            NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                             "kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = b[i] + 1; }\n";
+            NSError* err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+            if (lib) {
+                id<MTLFunction> fn = [lib newFunctionWithName:@"k"];
+                if (fn) pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+            }
+        }
+        st->poolPtr = (__bridge_retained void*)[pool copy];
+        st->queuesPtr = (__bridge_retained void*)[qs copy];
+        st->psoPtr = pso ? (__bridge_retained void*)pso : NULL;
+        add([NSString stringWithFormat:@"churn: metal dev=%d queues=%lu pool=%lu pso=%d", dev != nil,
+             (unsigned long)qs.count, (unsigned long)pool.count, pso != nil]);
+    }
+    return YES;
+}
+
+static void ProbeChurnStop(ProbeChurnState* st) {
+    if (st->poolPtr) { CFRelease(st->poolPtr); st->poolPtr = NULL; }
+    if (st->queuesPtr) { CFRelease(st->queuesPtr); st->queuesPtr = NULL; }
+    if (st->psoPtr) { CFRelease(st->psoPtr); st->psoPtr = NULL; }
+    if (st->svcClose) {
+        for (int i = 0; i < st->nConns; ++i) if (st->conns[i]) st->svcClose(st->conns[i]);
+        if (st->ctrl) st->svcClose(st->ctrl);
+    }
+    if (st->svc && st->objRel) st->objRel(st->svc);
+    st->svc = 0;
+    st->ctrl = 0;
+    st->nConns = 0;
+}
+
+static void ProbeChurnCalibration(ProbeChurnState* st, void (^add)(NSString*)) {
+    if (!st->queueInSz) return;
+    uint8_t qIn[0x410];
+    memset(qIn, 0, sizeof(qIn));
+    uint8_t outB[16];
+    int made = 0, deleted = 0;
+    for (int i = 0; i < 3; ++i) {
+        memset(outB, 0, sizeof(outB));
+        size_t osz = 16;
+        kern_return_t kr = st->callMethod(st->ctrl, 6, NULL, 0, qIn, st->queueInSz, NULL, NULL, outB, &osz);
+        if (kr == KERN_SUCCESS) {
+            uint64_t qid = 0;
+            memcpy(&qid, outB, 8);
+            made++;
+            uint64_t din[1] = {(uint32_t)qid};
+            if (st->callMethod(st->ctrl, 7, din, 1, NULL, 0, NULL, NULL, NULL, NULL) == KERN_SUCCESS) deleted++;
+        }
+        usleep(150000);
+    }
+    int conns = 0, connQueues = 0;
+    for (int i = 0; i < 2; ++i) {
+        mach_port_t c = MACH_PORT_NULL;
+        if (st->svcOpen(st->svc, mach_task_self(), 1, &c) != KERN_SUCCESS || !c) continue;
+        conns++;
+        memset(outB, 0, sizeof(outB));
+        size_t osz = 16;
+        if (st->callMethod(c, 6, NULL, 0, qIn, st->queueInSz, NULL, NULL, outB, &osz) == KERN_SUCCESS) {
+            connQueues++;
+            uint64_t qid = 0;
+            memcpy(&qid, outB, 8);
+            uint64_t din[1] = {(uint32_t)qid};
+            st->callMethod(c, 7, din, 1, NULL, 0, NULL, NULL, NULL, NULL);
+        }
+        usleep(100000);
+        st->svcClose(c);
+        usleep(150000);
+    }
+    add([NSString stringWithFormat:@"churn: calibration queues made=%d deleted=%d tempConns=%d connQueues=%d",
+         made, deleted, conns, connQueues]);
+}
+
+static void ProbeChurnStorm(ProbeChurnState* st, uint64_t handoffVA, uint64_t ttbatVA, void (^add)(NSString*)) {
+    __atomic_store_n(&st->stop, 0, __ATOMIC_RELAXED);
+    enum { NW = 8 };
+    pthread_t th[NW];
+    ProbeWorkerArg args[NW];
+    static const int roles[NW] = {1, 1, 0, 0, 2, 2, 3, 3};
+    int created = 0;
+    for (int w = 0; w < NW; ++w) {
+        args[w].st = st;
+        args[w].conn = st->nConns ? st->conns[w % st->nConns] : 0;
+        args[w].role = roles[w];
+        args[w].seed = (uint32_t)w + 1;
+        if (pthread_create(&th[w], NULL, ProbeChurnWorker, &args[w]) == 0) created++;
+    }
+    add([NSString stringWithFormat:@"churn: storm threads=%d", created]);
+    for (int tick = 1; tick <= 5; ++tick) {
+        usleep(2200 * 1000);
+        uint64_t tms = (uint64_t)tick * 2200;
+        add([NSString stringWithFormat:@"churn: t=%llums qC=%llu qD=%llu qF=%llu rC=%llu rD=%llu rF=%llu gpu=%llu connO=%llu connC=%llu connF=%llu",
+             (unsigned long long)tms, (unsigned long long)st->qCreate, (unsigned long long)st->qDel,
+             (unsigned long long)st->qFail, (unsigned long long)st->rCreate, (unsigned long long)st->rDel,
+             (unsigned long long)st->rFail, (unsigned long long)st->gpuCommits, (unsigned long long)st->connOpen,
+             (unsigned long long)st->connClose, (unsigned long long)st->connFail]);
+        ProbeRegionSample(@"handoff", handoffVA, tms, add);
+        ProbeRegionSample(@"ttbat", ttbatVA, tms, add);
+    }
+    __atomic_store_n(&st->stop, 1, __ATOMIC_RELAXED);
+    for (int w = 0; w < created; ++w) pthread_join(th[w], NULL);
+    add(@"churn: storm stopped");
+}
+
+static void ProbeRunChurn(uint64_t slide, void (^add)(NSString*)) {
+    add(@"--- IOUAT globals + shared regions ---");
+    add(ProbeRead(@"iouat-globals[0]", kProbeIOUATGlobals, slide, 0x10));
+    add(ProbeRead(@"iouat-globals[1]", kProbeIOUATGlobals + 0x10, slide, 0x10));
+    add(ProbeRead(@"iouat-globals[2]", kProbeIOUATGlobals + 0x20, slide, 0x10));
+    add(ProbeRead(@"iouat-regions[0]", kProbeIOUATRegions, slide, 0x20));
+    add(ProbeRead(@"iouat-regions[1]", kProbeIOUATRegions + 0x20, slide, 0x10));
+
+    uint64_t sharedVA = 0, l2VA = 0, ttbatVA = 0, handoffVA = 0;
+    ProbeReadU64(kProbeIOUATSharedPtr + slide, &sharedVA);
+    ProbeReadU64(kProbeIOUATL2Ptr + slide, &l2VA);
+    ProbeReadU64(kProbeIOUATTtbatPtr + slide, &ttbatVA);
+    ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA);
+    add([NSString stringWithFormat:@"regions shared=%#llx l2=%#llx ttbat=%#llx handoff=%#llx",
+         (unsigned long long)sharedVA, (unsigned long long)l2VA, (unsigned long long)ttbatVA,
+         (unsigned long long)handoffVA]);
+    ProbeRegionDump(@"shared", sharedVA, add);
+    ProbeRegionDump(@"l2", l2VA, add);
+    ProbeRegionDump(@"ttbat", ttbatVA, add);
+    ProbeRegionDump(@"handoff", handoffVA, add);
+
+    uint64_t debugAddr = kProbeIOUATDebug + slide;
+    uint64_t debugWord = 0;
+    if (!ProbeReadU64(debugAddr, &debugWord)) {
+        add([NSString stringWithFormat:@"iouat_debug read failed err=%@", krw_last_error()]);
+        return;
+    }
+    uint64_t debugOld = debugWord;
+    uint64_t debugNew = (debugWord & ~0xffffffffULL) | (uint64_t)((uint32_t)debugWord | 3u);
+    add([NSString stringWithFormat:@"iouat_debug old=%#llx new=%#llx", (unsigned long long)debugOld,
+         (unsigned long long)debugNew]);
+    int wst = krw_kwrite64(debugAddr, debugNew);
+    add([NSString stringWithFormat:@"iouat_debug write status=%d err=%@", wst, krw_last_error()]);
+    uint64_t debugCheck = 0;
+    ProbeReadU64(debugAddr, &debugCheck);
+    add([NSString stringWithFormat:@"iouat_debug readback=%#llx", (unsigned long long)debugCheck]);
+
+    ProbeChurnState st;
+    BOOL started = (wst == KRWStatusOK && (uint32_t)debugCheck == ((uint32_t)debugOld | 3u)) ? ProbeChurnStart(&st, add) : NO;
+    if (started) {
+        usleep(600 * 1000);
+        ProbeChurnCalibration(&st, add);
+        usleep(400 * 1000);
+        add(@"--- regions after calibration ---");
+        ProbeRegionDump(@"ttbat", ttbatVA, add);
+        ProbeRegionDump(@"handoff", handoffVA, add);
+    }
+
+    /* Restore iouat_debug before the storm so high-rate maps do not flood syslog. */
+    int rst = krw_kwrite64(debugAddr, debugOld);
+    uint64_t debugAfterRestore = 0;
+    ProbeReadU64(debugAddr, &debugAfterRestore);
+    add([NSString stringWithFormat:@"iouat_debug restore status=%d readback=%#llx", rst,
+         (unsigned long long)debugAfterRestore]);
+
+    if (started) {
+        if (st.queueInSz && st.nConns) {
+            ProbeChurnStorm(&st, handoffVA, ttbatVA, add);
+        }
+        add(@"--- regions after storm ---");
+        ProbeRegionDump(@"ttbat", ttbatVA, add);
+        ProbeRegionDump(@"handoff", handoffVA, add);
+        ProbeChurnStop(&st);
+    }
+    add(ProbeRead(@"agx-uat-flag(post-churn)", kProbeAGXFlag, slide, 8));
+    add(ProbeRead(@"iouat_debug(final)", kProbeIOUATDebug, slide, 8));
+}
+
 void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     void (^finish)(BOOL, NSString*) = [completion copy];
     NSString* probeMode = [mode copy] ?: @"full";
     BOOL doAGX = ![probeMode isEqualToString:@"sptm"];
     BOOL doSPTM = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"sptm"];
     BOOL doMetal = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"metal"];
+    BOOL doChurn = [probeMode isEqualToString:@"full"] || [probeMode isEqualToString:@"churn"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -189,6 +649,10 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
             add([@"counters@after-wake-idle " stringByAppendingString:ProbeCountersSummary()]);
             add(ProbeRead(@"after-wake agx-uat-flag", kProbeAGXFlag, info.kernelSlide, 8));
         }
+      }
+
+      if (doChurn) {
+        ProbeRunChurn(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
