@@ -752,6 +752,137 @@ static void ProbeRunIdle(uint64_t slide, void (^add)(NSString*)) {
     }
 }
 
+typedef CFTypeRef (*ProbeCreateCFPropFn)(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
+typedef kern_return_t (*ProbeGetParentFn)(mach_port_t, const char*, mach_port_t*);
+
+static NSString* ProbeCFValueDescription(CFTypeRef value) {
+    if (!value) return @"(null)";
+    CFTypeID tid = CFGetTypeID(value);
+    if (tid == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &n);
+        return [NSString stringWithFormat:@"num %lld (%#llx)", (long long)n, (unsigned long long)n];
+    }
+    if (tid == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)value) ? @"bool true" : @"bool false";
+    if (tid == CFStringGetTypeID()) {
+        const char* s = CFStringGetCStringPtr((CFStringRef)value, kCFStringEncodingUTF8);
+        if (s) return [NSString stringWithFormat:@"str \"%s\"", s];
+        char buf[256] = {0};
+        if (CFStringGetCString((CFStringRef)value, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+            return [NSString stringWithFormat:@"str \"%s\"", buf];
+        }
+        return @"str";
+    }
+    if (tid == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)value);
+        const uint8_t* p = CFDataGetBytePtr((CFDataRef)value);
+        NSMutableString* hex = [NSMutableString string];
+        for (CFIndex i = 0; i < len && i < 16; ++i) [hex appendFormat:@"%02x", p[i]];
+        return [NSString stringWithFormat:@"data len=%ld %@", (long)len, hex];
+    }
+    return [NSString stringWithFormat:@"typeid=%lu", (unsigned long)tid];
+}
+
+static void ProbeDumpIORegProps(void (^add)(NSString*)) {
+    void* ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    if (!ioKit) {
+        add(@"slots: dlopen IOKit failed");
+        return;
+    }
+    ProbeSvcMatchingFn svcMatching = (ProbeSvcMatchingFn)dlsym(ioKit, "IOServiceMatching");
+    ProbeGetMatchingFn getMatching = (ProbeGetMatchingFn)dlsym(ioKit, "IOServiceGetMatchingService");
+    ProbeCreateCFPropFn createProp = (ProbeCreateCFPropFn)dlsym(ioKit, "IORegistryEntryCreateCFProperty");
+    ProbeGetParentFn getParent = (ProbeGetParentFn)dlsym(ioKit, "IORegistryEntryGetParentEntry");
+    if (!svcMatching || !getMatching || !createProp || !getParent) {
+        add(@"slots: IOKit property symbols missing");
+        return;
+    }
+    static const char* keys[] = {
+        "gpu-idle-off-delay-ms", "gpu-fender-idle-off-delay-ms", "gpu-fw-early-wake-timeout-ms",
+        "gpu-iouat", "gpu", "gpu-region-base", "gfx-handoff-base", "gfx-shared-region-base",
+        "gfx-shared-l2-region-base", "gfx-shared-region-size", "uat-enforce-gpu-carveout",
+        "verify-gmmu-tlbis-at-sync", "issue-gmmu-tlbis-at-retype",
+    };
+    static const char* services[] = {"AGXAccelerator", "AGXAcceleratorG15P_B0", "sgx", "IOGPUDevice"};
+    for (size_t si = 0; si < sizeof(services) / sizeof(services[0]); ++si) {
+        CFMutableDictionaryRef md = svcMatching(services[si]);
+        if (!md) continue;
+        mach_port_t node = getMatching(0, md);
+        if (!node) continue;
+        add([NSString stringWithFormat:@"slots: service %s node=%u", services[si], (unsigned)node]);
+        mach_port_t cur = node;
+        for (int depth = 0; depth < 3; ++depth) {
+            for (size_t ki = 0; ki < sizeof(keys) / sizeof(keys[0]); ++ki) {
+                CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, keys[ki], kCFStringEncodingUTF8);
+                if (!key) continue;
+                CFTypeRef val = createProp(cur, key, kCFAllocatorDefault, 0);
+                if (val) {
+                    add([NSString stringWithFormat:@"slots: prop depth=%d %s = %@", depth, keys[ki], ProbeCFValueDescription(val)]);
+                    CFRelease(val);
+                }
+                CFRelease(key);
+            }
+            mach_port_t parent = 0;
+            if (getParent(cur, "IOService", &parent) != KERN_SUCCESS || !parent) break;
+            cur = parent;
+        }
+    }
+}
+
+static void ProbeRunSlots(uint64_t slide, void (^add)(NSString*)) {
+    uint64_t handoffVA = 0;
+    if (!ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA) || !handoffVA) {
+        add(@"slots: handoff pointer unavailable");
+        return;
+    }
+    add([NSString stringWithFormat:@"slots: handoff @%#llx", (unsigned long long)handoffVA]);
+    ProbeDumpIORegProps(add);
+
+    ProbeChurnState st;
+    if (!ProbeChurnStart(&st, add)) {
+        add(@"slots: churn start failed");
+        return;
+    }
+    NSArray<id<MTLCommandQueue>>* queues = (__bridge NSArray<id<MTLCommandQueue>>*)st.queuesPtr;
+    NSArray<id<MTLBuffer>>* pool = (__bridge NSArray<id<MTLBuffer>>*)st.poolPtr;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)st.psoPtr;
+    if (queues.count && pool.count && pso) {
+        long s = ProbeMetalSubmitOnce(queues[0], pool[0], pso);
+        add([NSString stringWithFormat:@"slots: initial submit status=%ld", s]);
+    }
+    for (int scan = 0; scan < 12; ++scan) {
+        if (scan > 0 && queues.count && pool.count && pso) {
+            long s = ProbeMetalSubmitOnce(queues[scan % queues.count], pool[scan % pool.count], pso);
+            if (scan == 1 || scan == 6) add([NSString stringWithFormat:@"slots: scan=%d submit status=%ld", scan, s]);
+        }
+        uint8_t slots[0x618];
+        memset(slots, 0, sizeof(slots));
+        if (krw_kreadbuf(handoffVA + 0x20, slots, sizeof(slots)) != KRWStatusOK) {
+            add([NSString stringWithFormat:@"slots: scan=%d read failed err=%@", scan, krw_last_error()]);
+            break;
+        }
+        int nz = 0;
+        for (int i = 0; i < 65; ++i) {
+            uint32_t state = 0;
+            uint64_t start = 0, size = 0;
+            memcpy(&state, slots + i * 24, 4);
+            memcpy(&start, slots + i * 24 + 8, 8);
+            memcpy(&size, slots + i * 24 + 16, 8);
+            if (state || start || size) {
+                nz++;
+                if (nz <= 6) {
+                    add([NSString stringWithFormat:@"slots: scan=%d slot=%d state=%u start=%#llx size=%#llx", scan, i, state,
+                         (unsigned long long)start, (unsigned long long)size]);
+                }
+            }
+        }
+        if (nz == 0) add([NSString stringWithFormat:@"slots: scan=%d all-zero", scan]);
+        else add([NSString stringWithFormat:@"slots: scan=%d nonzero=%d", scan, nz]);
+        usleep(100 * 1000);
+    }
+    ProbeChurnStop(&st);
+}
+
 static void ProbeRunWriteH(uint64_t slide, void (^add)(NSString*)) {
     uint64_t handoffVA = 0;
     if (!ProbeReadU64(kProbeIOUATHandoffPtr + slide, &handoffVA) || !handoffVA) {
@@ -822,6 +953,7 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
     BOOL doReset = [probeMode isEqualToString:@"reset"];
     BOOL doIdle = [probeMode isEqualToString:@"idle"];
     BOOL doWriteH = [probeMode isEqualToString:@"writeh"];
+    BOOL doSlots = [probeMode isEqualToString:@"slots"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       ProbeReportReset();
       NSMutableArray<NSString*>* lines = [NSMutableArray array];
@@ -906,6 +1038,9 @@ void ProbeRun(NSString* mode, void (^completion)(BOOL, NSString*)) {
       }
       if (doWriteH) {
         ProbeRunWriteH(info.kernelSlide, add);
+      }
+      if (doSlots) {
+        ProbeRunSlots(info.kernelSlide, add);
       }
 
       add([@"counters@pre-deinit " stringByAppendingString:ProbeCountersSummary()]);
