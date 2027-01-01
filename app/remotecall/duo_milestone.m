@@ -865,6 +865,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     const char* launchdShell = "/var/jb/usr/bin/dash";
     const char* launchdFlag = "-c";
     const char* launchdCmd = launchdCmdText.UTF8String;
+    const char* dashProfile = "MobileBackup";
     uint64_t issueFileFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
     uint64_t strlenFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "strlen");
     uint64_t mkdirFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, "mkdir");
@@ -886,7 +887,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     size_t spawnLength = 0;
     size_t exeOff = 0, arg0Off = 0, arg1Off = 0, arg2Off = 0, env0Off = 0, env1Off = 0, env2Off = 0;
     size_t sbProfileOff = 0, sbContainerOff = 0, sbPolicyOff = 0;
-    size_t dashShellOff = 0, dashFlagOff = 0, dashCmdOff = 0;
+    size_t dashShellOff = 0, dashFlagOff = 0, dashCmdOff = 0, dashProfileOff = 0;
     size_t tokenClassOff[RCTokenCount] = {0}, tokenPathOff[RCTokenCount] = {0}, tokenFileOff[RCTokenCount] = {0};
     BOOL spawnStringsOK =
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, executable.fileSystemRepresentation, &exeOff) &&
@@ -901,7 +902,8 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, sbPolicy, &sbPolicyOff) &&
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdShell, &dashShellOff) &&
         RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdFlag, &dashFlagOff) &&
-        RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdCmd, &dashCmdOff);
+        RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, launchdCmd, &dashCmdOff) &&
+        RCAppendCString(spawnTable, sizeof(spawnTable), &spawnLength, dashProfile, &dashProfileOff);
     for (int i = 0; spawnStringsOK && i < RCTokenCount; ++i) {
         NSString* tokenFile = [helperDir stringByAppendingPathComponent:[NSString stringWithUTF8String:tokenNames[i]]];
         const char* tokenFilePath = tokenFile.fileSystemRepresentation;
@@ -922,7 +924,9 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     size_t dashArgvOff = (sbAttrsOff + sbAttrsSize + 7) & ~(size_t)7;
     size_t dashPidOff = dashArgvOff + 4 * sizeof(uint64_t);
     size_t dashAttrCellOff = dashPidOff + 16;
-    size_t spawnBufferSize = dashAttrCellOff + 16;
+    size_t dashSbAttrsOff = (dashAttrCellOff + 16 + 15) & ~(size_t)15;
+    size_t dashSbAttrsSize = 0x2000;
+    size_t spawnBufferSize = dashSbAttrsOff + dashSbAttrsSize;
     size_t spawnAllocSize = ((spawnBufferSize + RCProofChunkSize - 1) / RCProofChunkSize) * RCProofChunkSize;
     uint64_t remoteBuffer = 0;
     arguments[0] = spawnAllocSize + RCProofJmpHeadroom;
@@ -1045,16 +1049,39 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     RCLog(logger, @"RC ROOT SPAWN path=%@ arg=%s profile=%s attr_init=%llu persona=%llu uid=%llu gid=%llu sb_profile_ret=%llu sb_container_ret=%llu sb_macret=%llu sb_size=%zu status=%@ ret=%llu", executable, arg1, sbProfile, attrInitResult, personaResult, personaUidResult, personaGidResult, sbProfileResult, sbContainerResult, sbMacResult, sbAttrsSize, helperOutput, spawnResult);
     if (spawnResult != 0) return RCFail(error, 184, [NSString stringWithFormat:@"posix_spawn returned %llu", spawnResult]);
 
+    uint64_t dashAttrInit = UINT64_MAX, dashSbInit = UINT64_MAX, dashSbProfileRet = UINT64_MAX, dashSbContainerRet = UINT64_MAX, dashSbMacRet = UINT64_MAX;
+    arguments[0] = remoteBuffer + dashSbAttrsOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsInitFn, arguments, 1, NULL, 0, NULL, error, @"dash-sbattrs-init"))
+        return NO;
+    arguments[0] = remoteBuffer + dashSbAttrsOff;
+    arguments[1] = remoteBuffer + dashProfileOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsSetProfileFn, arguments, 2, NULL, 0, &dashSbProfileRet, error, @"dash-sbattrs-profile"))
+        return NO;
+    arguments[0] = remoteBuffer + dashSbAttrsOff;
+    arguments[1] = remoteBuffer + sbContainerOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, sbAttrsSetContainerFn, arguments, 2, NULL, 0, &dashSbContainerRet, error, @"dash-sbattrs-container"))
+        return NO;
+    arguments[0] = remoteBuffer + dashAttrCellOff;
+    if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, attrInitFn, arguments, 1, NULL, 0, &dashAttrInit, error, @"dash-attr-init"))
+        return NO;
+    if (dashAttrInit == 0) {
+        arguments[0] = remoteBuffer + dashAttrCellOff;
+        arguments[1] = remoteBuffer + sbPolicyOff;
+        arguments[2] = remoteBuffer + dashSbAttrsOff;
+        arguments[3] = dashSbAttrsSize;
+        if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, setMacPolicyInfoFn, arguments, 4, NULL, 0, &dashSbMacRet, error, @"dash-sbattrs-macpolicy"))
+            return NO;
+    }
     uint64_t dashSpawnResult = UINT64_MAX;
     arguments[0] = remoteBuffer + dashPidOff;
     arguments[1] = remoteBuffer + dashShellOff;
     arguments[2] = 0;
-    arguments[3] = 0; // attr = NULL: inherit launchd's unsandboxed creds/profile
+    arguments[3] = (dashAttrInit == 0 && dashSbMacRet == 0) ? remoteBuffer + dashAttrCellOff : 0;
     arguments[4] = remoteBuffer + dashArgvOff;
     arguments[5] = remoteBuffer + envpOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &dashSpawnResult, error, @"launchd-shell-spawn"))
         return NO;
-    RCLog(logger, @"RC ROOT DASH spawn path=%s attr=inherit ret=%llu", launchdShell, dashSpawnResult);
+    RCLog(logger, @"RC ROOT DASH spawn path=%s profile=%s attr_init=%llu sb_init=%llu profile_ret=%llu container_ret=%llu mac_ret=%llu ret=%llu", launchdShell, dashProfile, dashAttrInit, dashSbInit, dashSbProfileRet, dashSbContainerRet, dashSbMacRet, dashSpawnResult);
     return YES;
 }
 
