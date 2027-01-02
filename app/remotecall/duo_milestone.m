@@ -1146,7 +1146,7 @@ static BOOL RCDuoRunRootProof(RCDuoAddressSpace* space, uint64_t targetThread, u
     arguments[5] = remoteBuffer + envpOff;
     if (!RCDuoRemoteDispatch(space, targetThread, targetOriginalOptions, exceptionPort, pending, pendingActive, posixSpawnFn, arguments, 6, NULL, 0, &dashSpawnResult, error, @"launchd-shell-spawn"))
         return NO;
-    RCLog(logger, @"RC ROOT DASH spawn path=%s profile=%s attr_init=%llu sb_init=%llu profile_ret=%llu container_ret=%llu mac_ret=%llu ret=%llu", launchdShell, dashProfile, dashAttrInit, dashSbInit, dashSbProfileRet, dashSbContainerRet, dashSbMacRet, dashSpawnResult);
+    RCLog(logger, @"RC ROOT DASH spawn path=%s profile=%s extra=%lu arg1=%s attr_init=%llu sb_init=%llu profile_ret=%llu container_ret=%llu mac_ret=%llu ret=%llu", launchdShell, dashProfile, (unsigned long)launchdExtraArgs.count, launchdExtraArgs.count ? launchdExtraArgs[0].UTF8String : "(none)", dashAttrInit, dashSbInit, dashSbProfileRet, dashSbContainerRet, dashSbMacRet, dashSpawnResult);
     return YES;
 }
 

@@ -320,14 +320,28 @@ static ssize_t ProbeHelperReadSmallFile(const char* path, char* out, size_t cap)
     return n;
 }
 
+static void ProbeGpuChildLog(const char* path, const char* text) {
+    os_log(OS_LOG_DEFAULT, "%{public}s", text);
+    if (path && *path) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) { write(fd, text, strlen(text)); close(fd); }
+    }
+    int fd = open("/tmp/gpu-child.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) { write(fd, text, strlen(text)); close(fd); }
+}
+
 __attribute__((constructor)) static void ProbeGpuChildConstructor(void) {
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();
     if (argc < 2 || !argv || !argv[1] || strcmp(argv[1], "--gpu-child") != 0) return;
-    os_log(OS_LOG_DEFAULT, "GPUCHILD start pid=%d uid=%d", getpid(), getuid());
+    const char* logPath = (argc >= 3 && argv[2]) ? argv[2] : NULL;
+    char line[512] = {0};
+    snprintf(line, sizeof(line), "GPUCHILD start pid=%d uid=%d argc=%d path=%s\n", getpid(), getuid(), argc, logPath ? logPath : "(none)");
+    ProbeGpuChildLog(logPath, line);
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        os_log(OS_LOG_DEFAULT, "GPUCHILD device=%{public}@", dev ?: @"nil");
+        snprintf(line, sizeof(line), "GPUCHILD device=%s\n", dev ? dev.name.UTF8String : "nil");
+        ProbeGpuChildLog(logPath, line);
         id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
         id<MTLBuffer> src = dev ? [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> dst = dev ? [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared] : nil;
@@ -339,11 +353,15 @@ __attribute__((constructor)) static void ProbeGpuChildConstructor(void) {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            os_log(OS_LOG_DEFAULT, "GPUCHILD blit status=%ld first=%02x", (long)cb.status, dst.contents ? ((const uint8_t*)dst.contents)[0] : 0);
+            snprintf(line, sizeof(line), "GPUCHILD blit status=%ld first=%02x\n", (long)cb.status, dst.contents ? ((const uint8_t*)dst.contents)[0] : 0);
+            ProbeGpuChildLog(logPath, line);
+        } else {
+            ProbeGpuChildLog(logPath, "GPUCHILD metal setup failed\n");
         }
         usleep(1500 * 1000);
     }
-    os_log(OS_LOG_DEFAULT, "GPUCHILD exit pid=%d", getpid());
+    snprintf(line, sizeof(line), "GPUCHILD exit pid=%d\n", getpid());
+    ProbeGpuChildLog(logPath, line);
     _exit(0);
 }
 
