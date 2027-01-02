@@ -14,6 +14,7 @@
 #import <sys/sysctl.h>
 #import <dlfcn.h>
 #import <crt_externs.h>
+#import <dirent.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <pthread.h>
@@ -318,6 +319,102 @@ static ssize_t ProbeHelperReadSmallFile(const char* path, char* out, size_t cap)
         else out[cap - 1] = '\0';
     }
     return n;
+}
+
+typedef struct {
+    char exe[128];
+    char name[200];
+    char bundle[200];
+} ProbeBridgeAppInfo;
+
+static int ProbeBridgeCollectApps(ProbeBridgeAppInfo* apps, int maxApps) {
+    int count = 0;
+    DIR* top = opendir("/var/containers/Bundle/Application");
+    if (!top) return 0;
+    struct dirent* e;
+    while ((e = readdir(top)) != NULL && count < maxApps) {
+        if (e->d_name[0] == '.') continue;
+        char containerPath[1400];
+        snprintf(containerPath, sizeof(containerPath), "/var/containers/Bundle/Application/%s", e->d_name);
+        DIR* inner = opendir(containerPath);
+        if (!inner) continue;
+        struct dirent* ae;
+        while ((ae = readdir(inner)) != NULL && count < maxApps) {
+            size_t nlen = strlen(ae->d_name);
+            if (nlen < 5 || strcmp(ae->d_name + nlen - 4, ".app") != 0) continue;
+            char infoPath[1800];
+            snprintf(infoPath, sizeof(infoPath), "%s/%s/Info.plist", containerPath, ae->d_name);
+            @autoreleasepool {
+                NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithUTF8String:infoPath]];
+                if (![info isKindOfClass:[NSDictionary class]]) continue;
+                id bundleValue = info[@"CFBundleIdentifier"];
+                id nameValue = info[@"CFBundleDisplayName"];
+                if (![nameValue isKindOfClass:[NSString class]]) nameValue = info[@"CFBundleName"];
+                id exeValue = info[@"CFBundleExecutable"];
+                NSString* bundle = [bundleValue isKindOfClass:[NSString class]] ? bundleValue : @"?";
+                NSString* name = [nameValue isKindOfClass:[NSString class]] ? nameValue : [NSString stringWithUTF8String:ae->d_name];
+                NSString* exe = [exeValue isKindOfClass:[NSString class]] ? exeValue : @"";
+                ProbeBridgeAppInfo* a = &apps[count++];
+                strlcpy(a->exe, exe.UTF8String ?: "", sizeof(a->exe));
+                strlcpy(a->name, name.UTF8String ?: "", sizeof(a->name));
+                strlcpy(a->bundle, bundle.UTF8String ?: "", sizeof(a->bundle));
+            }
+        }
+        closedir(inner);
+    }
+    closedir(top);
+    return count;
+}
+
+static void ProbeBridgeListApps(char* out, size_t cap, size_t* len) {
+    ProbeBridgeAppInfo* apps = (ProbeBridgeAppInfo*)calloc(256, sizeof(ProbeBridgeAppInfo));
+    if (!apps) { ProbeHelperAppend(out, cap, len, "ERR out of memory\n"); return; }
+    int n = ProbeBridgeCollectApps(apps, 256);
+    ProbeHelperAppend(out, cap, len, "OK\nInstalled apps (%d):\n", n);
+    for (int i = 0; i < n; ++i) {
+        ProbeHelperAppend(out, cap, len, "%s | %s | %s\n", apps[i].name, apps[i].bundle, apps[i].exe);
+    }
+    free(apps);
+}
+
+static void ProbeBridgeListProcs(char* out, size_t cap, size_t* len) {
+    ProbeBridgeAppInfo* apps = (ProbeBridgeAppInfo*)calloc(256, sizeof(ProbeBridgeAppInfo));
+    int appCount = apps ? ProbeBridgeCollectApps(apps, 256) : 0;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) {
+        ProbeHelperAppend(out, cap, len, "ERR sysctl size errno=%d\n", errno);
+        free(apps);
+        return;
+    }
+    void* buf = malloc(size);
+    if (!buf) { ProbeHelperAppend(out, cap, len, "ERR out of memory\n"); free(apps); return; }
+    if (sysctl(mib, 4, buf, &size, NULL, 0) != 0) {
+        ProbeHelperAppend(out, cap, len, "ERR sysctl read errno=%d\n", errno);
+        free(buf); free(apps);
+        return;
+    }
+    size_t count = size / sizeof(struct kinfo_proc);
+    struct kinfo_proc* procs = (struct kinfo_proc*)buf;
+    ProbeHelperAppend(out, cap, len, "OK\nRunning processes (%zu):\n", count);
+    for (size_t i = 0; i < count; ++i) {
+        int pid = procs[i].kp_proc.p_pid;
+        char comm[32] = {0};
+        strlcpy(comm, procs[i].kp_proc.p_comm, sizeof(comm));
+        const char* matchedName = NULL;
+        const char* matchedBundle = NULL;
+        for (int a = 0; a < appCount; ++a) {
+            if (apps[a].exe[0] && strcmp(apps[a].exe, comm) == 0) {
+                matchedName = apps[a].name;
+                matchedBundle = apps[a].bundle;
+                break;
+            }
+        }
+        if (matchedBundle) ProbeHelperAppend(out, cap, len, "%d %s | %s | %s\n", pid, comm, matchedName, matchedBundle);
+        else ProbeHelperAppend(out, cap, len, "%d %s\n", pid, comm);
+    }
+    free(buf);
+    free(apps);
 }
 
 static void ProbeGpuChildLog(const char* path, const char* text) {
@@ -725,6 +822,53 @@ __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
                         char eres[1600] = {0};
                         snprintf(eres, sizeof(eres), "EXECVE_FAIL path=%s errno=%d\n", args[0], eerr);
                         ProbeHelperAppendFile(resultPath, eres);
+                    }
+                }
+            }
+            char bridgeCfgPath[1200] = {0};
+            snprintf(bridgeCfgPath, sizeof(bridgeCfgPath), "%s/bridge-dir.txt", docsDir);
+            if (access(bridgeCfgPath, F_OK) == 0) {
+                char bridgeDir[1024] = {0};
+                ssize_t bdLen = ProbeHelperReadSmallFile(bridgeCfgPath, bridgeDir, sizeof(bridgeDir) - 1);
+                if (bdLen > 0) {
+                    while (bdLen > 0 && (bridgeDir[bdLen - 1] == '\n' || bridgeDir[bdLen - 1] == '\r' || bridgeDir[bdLen - 1] == ' ' || bridgeDir[bdLen - 1] == '\t')) bridgeDir[--bdLen] = '\0';
+                    if (bridgeDir[0]) {
+                        char reqPath[1400] = {0}, resPath[1400] = {0}, tmpPath[1400] = {0};
+                        snprintf(reqPath, sizeof(reqPath), "%s/jb-request.txt", bridgeDir);
+                        snprintf(resPath, sizeof(resPath), "%s/jb-result.txt", bridgeDir);
+                        snprintf(tmpPath, sizeof(tmpPath), "%s/jb-result.tmp", bridgeDir);
+                        if (access(reqPath, F_OK) == 0) {
+                            char req[4096] = {0};
+                            ssize_t reqLen = ProbeHelperReadSmallFile(reqPath, req, sizeof(req) - 1);
+                            unlink(reqPath);
+                            if (reqLen > 0) {
+                                while (reqLen > 0 && (req[reqLen - 1] == '\n' || req[reqLen - 1] == '\r' || req[reqLen - 1] == ' ' || req[reqLen - 1] == '\t')) req[--reqLen] = '\0';
+                                char* resp = (char*)calloc(1, 65536);
+                                if (resp) {
+                                    size_t respLen = 0;
+                                    if (strcmp(req, "APPS") == 0) {
+                                        ProbeBridgeListApps(resp, 65536, &respLen);
+                                    } else if (strcmp(req, "PROCS") == 0) {
+                                        ProbeBridgeListProcs(resp, 65536, &respLen);
+                                    } else {
+                                        ProbeHelperAppend(resp, 65536, &respLen, "ERR unknown bridge command\n");
+                                    }
+                                    int rfd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                                    if (rfd >= 0) {
+                                        ssize_t written = 0;
+                                        while ((size_t)written < respLen) {
+                                            ssize_t w = write(rfd, resp + written, respLen - (size_t)written);
+                                            if (w <= 0) break;
+                                            written += w;
+                                        }
+                                        close(rfd);
+                                        chmod(tmpPath, 0644);
+                                        rename(tmpPath, resPath);
+                                    }
+                                    free(resp);
+                                }
+                            }
+                        }
                     }
                 }
             }
