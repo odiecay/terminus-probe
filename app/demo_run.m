@@ -358,7 +358,12 @@ __attribute__((constructor)) static void ProbeGpuChildConstructor(void) {
         } else {
             ProbeGpuChildLog(logPath, "GPUCHILD metal setup failed\n");
         }
-        usleep(1500 * 1000);
+        long sleepMs = (argc >= 4 && argv[3]) ? strtol(argv[3], NULL, 10) : 1500;
+        if (sleepMs < 0) sleepMs = 0;
+        if (sleepMs > 60000) sleepMs = 60000;
+        snprintf(line, sizeof(line), "GPUCHILD sleeping %ld ms\n", sleepMs);
+        ProbeGpuChildLog(logPath, line);
+        usleep((useconds_t)sleepMs * 1000);
     }
     snprintf(line, sizeof(line), "GPUCHILD exit pid=%d\n", getpid());
     ProbeGpuChildLog(logPath, line);
