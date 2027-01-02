@@ -320,6 +320,33 @@ static ssize_t ProbeHelperReadSmallFile(const char* path, char* out, size_t cap)
     return n;
 }
 
+__attribute__((constructor)) static void ProbeGpuChildConstructor(void) {
+    int argc = *_NSGetArgc();
+    char** argv = *_NSGetArgv();
+    if (argc < 2 || !argv || !argv[1] || strcmp(argv[1], "--gpu-child") != 0) return;
+    os_log(OS_LOG_DEFAULT, "GPUCHILD start pid=%d uid=%d", getpid(), getuid());
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        os_log(OS_LOG_DEFAULT, "GPUCHILD device=%{public}@", dev ?: @"nil");
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        id<MTLBuffer> src = dev ? [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> dst = dev ? [dev newBufferWithLength:0x4000 options:MTLResourceStorageModeShared] : nil;
+        if (src.contents) memset(src.contents, 0x5a, 0x4000);
+        if (q && src && dst) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+            [enc copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:0x4000];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            os_log(OS_LOG_DEFAULT, "GPUCHILD blit status=%ld first=%02x", (long)cb.status, dst.contents ? ((const uint8_t*)dst.contents)[0] : 0);
+        }
+        usleep(1500 * 1000);
+    }
+    os_log(OS_LOG_DEFAULT, "GPUCHILD exit pid=%d", getpid());
+    _exit(0);
+}
+
 __attribute__((constructor)) static void ProbeRootHelperConstructor(void) {
     int argc = *_NSGetArgc();
     char** argv = *_NSGetArgv();
